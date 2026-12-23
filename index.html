@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17203a">
+  <meta name="description" content="OpenNews - a static, private, open source news reader">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: http: blob: data:; style-src 'self'; script-src 'self' blob:; connect-src 'self' https: http:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'">
+  <title>OpenNews</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="header-inner">
+      <div class="site-identity">
+        <a class="site-title" href="./" aria-label="OpenNews home">OpenNews</a>
+        <a id="version-link" class="version-link" target="_blank" rel="noopener noreferrer" hidden>
+          <small id="app-version"></small>
+        </a>
+        <span id="version-status" class="version-status" role="status"></span>
+      </div>
+      <div class="header-actions">
+        <div class="source-menu">
+          <button id="sources-menu-button" class="link-button header-menu-button" type="button" aria-expanded="false" aria-haspopup="true">Sources</button>
+          <div id="sources-menu" class="source-menu-list" hidden>
+            <button class="menu-link" type="button" data-open-popup="view-sources-dialog">View sources</button>
+            <button class="menu-link" type="button" data-open-popup="add-sources-dialog">Add sources</button>
+            <button class="menu-link" type="button" data-open-popup="export-sources-dialog">Export sources</button>
+          </div>
+        </div>
+        <div class="options-menu">
+          <button id="options-button" class="link-button header-menu-button" type="button" aria-expanded="false" aria-haspopup="true">Options</button>
+          <div id="options-menu" class="options-menu-list" hidden>
+            <label class="option-toggle">
+              <span>Dark mode</span>
+              <input id="dark-mode-toggle" type="checkbox">
+            </label>
+            <label>
+              <span>Font</span>
+              <select id="font-selection">
+                <option value="system">System</option>
+                <option value="sans">Sans serif</option>
+                <option value="serif">Serif</option>
+                <option value="mono">Monospace</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section id="feed-view" class="view is-active">
+      <div class="filters" aria-label="Feed filters">
+        <label>
+          <span>Source</span>
+          <select id="source-filter" aria-label="Filter by source">
+            <option value="">All sources</option>
+          </select>
+        </label>
+        <label>
+          <span>Sort</span>
+          <select id="sort-filter">
+            <option value="latest">Latest</option>
+            <option value="oldest">Oldest</option>
+            <option value="custom">Custom Range</option>
+          </select>
+        </label>
+        <button id="clear-filters" class="link-button" type="button">Reset</button>
+      </div>
+
+      <div id="feed-status" class="status" role="status" aria-live="polite"></div>
+      <div id="feed-grid" class="story-grid"></div>
+    </section>
+    <section id="source-view" class="view" aria-label="Source feed">
+      <button id="source-back" class="link-button" type="button">Back to all stories</button>
+      <div class="source-page-heading">
+        <img id="source-page-logo" class="source-profile-logo" alt="" hidden>
+        <div>
+          <h1 id="source-page-title" class="source-page-title"></h1>
+          <p id="source-page-description" class="source-page-description"></p>
+          <button id="source-page-remove" class="link-button source-remove-action" type="button" hidden>Remove source</button>
+        </div>
+      </div>
+      <div id="source-feed-grid" class="story-grid"></div>
+    </section>
+    <section id="reader-view" class="view" aria-label="Story">
+      <button id="reader-back" class="link-button" type="button">Back</button>
+      <article id="story-reader" class="story-reader"></article>
+    </section>
+  </main>
+
+  <dialog id="add-sources-dialog" class="popup-card">
+    <form id="source-form" method="dialog">
+      <div class="popup-heading">
+        <h2>Add sources</h2>
+        <button class="link-button" type="button" data-close-dialog="add-sources-dialog">Close</button>
+      </div>
+      <label>
+        <span>Manifest URL or pasted JSON</span>
+        <textarea id="source-input" rows="5" placeholder="https://example.org/manifest.json or { &quot;stories&quot;: [] }" required></textarea>
+      </label>
+      <button class="link-button" type="submit">Add source</button>
+      <div id="source-status" class="status" role="status" aria-live="polite"></div>
+    </form>
+  </dialog>
+
+  <dialog id="view-sources-dialog" class="popup-card">
+    <div class="popup-heading">
+      <h2>Sources</h2>
+      <button class="link-button" type="button" data-close-dialog="view-sources-dialog">Close</button>
+    </div>
+    <div id="source-list" class="source-list"></div>
+  </dialog>
+
+  <dialog id="remove-source-dialog" class="popup-card">
+    <form id="remove-source-form">
+      <div class="popup-heading">
+        <h2>Remove source?</h2>
+      </div>
+      <p id="remove-source-message"></p>
+      <div class="dialog-actions">
+        <button class="link-button" type="button" data-close-dialog="remove-source-dialog">Cancel</button>
+        <button class="link-button remove-source-confirm" type="submit">Remove source</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="date-range-dialog" class="popup-card">
+    <form id="date-range-form">
+      <div class="popup-heading">
+        <h2>Choose date range</h2>
+        <button class="link-button" type="button" data-close-dialog="date-range-dialog">Close</button>
+      </div>
+      <div class="date-range-fields">
+        <label>
+          <span>From</span>
+          <input id="date-start" type="date">
+        </label>
+        <label>
+          <span>To</span>
+          <input id="date-end" type="date">
+        </label>
+      </div>
+      <button class="link-button" type="submit">Apply range</button>
+      <div id="date-range-status" class="status" role="status" aria-live="polite"></div>
+    </form>
+  </dialog>
+
+  <dialog id="export-sources-dialog" class="popup-card">
+    <div class="popup-heading">
+      <h2>Export sources</h2>
+      <button class="link-button" type="button" data-close-dialog="export-sources-dialog">Close</button>
+    </div>
+    <p>Exports contain sources and encryption keys. Store the file securely.</p>
+    <button id="export-button" class="link-button" type="button">Download export</button>
+    <h3>Import</h3>
+    <label>
+      <span>Import mode</span>
+      <select id="import-mode">
+        <option value="merge">Merge</option>
+        <option value="replace">Replace</option>
+      </select>
+    </label>
+    <input id="import-file" type="file" accept="application/json,.json">
+    <div id="import-status" class="status" role="status" aria-live="polite"></div>
+  </dialog>
+
+  <dialog id="key-dialog">
+    <form id="key-form" method="dialog">
+      <h2>Unlock content</h2>
+      <p id="key-description"></p>
+      <label>
+        <span>Decryption key</span>
+        <input id="key-input" type="password" autocomplete="off" required>
+      </label>
+      <div class="dialog-actions">
+        <button class="button ghost" value="cancel">Cancel</button>
+        <button class="button" value="unlock">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <noscript>OpenNews requires JavaScript to load stories from locally configured sources.</noscript>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

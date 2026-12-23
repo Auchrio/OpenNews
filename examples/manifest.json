@@ -1,0 +1,52 @@
+{
+  "source": {
+    "title": "OpenNews Example",
+    "description": "A local demonstration source",
+    "author": "OpenNews Editorial",
+    "logo": "./opennews-logo.svg",
+    "recommendedSources": []
+  },
+  "stories": [
+    {
+      "id": "welcome",
+      "title": "Welcome to OpenNews",
+      "link": "./welcome.md",
+      "author": "OpenNews Editorial",
+      "thumbnail": "./opennews-example.svg",
+      "publishedAt": "2026-12-23T09:00:00Z",
+      "preview": "OpenNews turns independently hosted Markdown stories into a private, easy-to-use news feed."
+    },
+    {
+      "id": "community-garden",
+      "title": "Community garden opens for spring planting",
+      "author": "Maya Chen",
+      "link": "./community-garden.md",
+      "publishedAt": "2026-12-22T09:15:00Z",
+      "preview": "Neighbors are invited to reserve a plot, join a seed exchange, and help prepare the shared garden."
+    },
+    {
+      "id": "coastal-monitoring",
+      "title": "Coastal volunteers expand shoreline monitoring",
+      "author": "Elliot James",
+      "link": "./coastal-monitoring.md",
+      "publishedAt": "2026-12-21T14:00:00Z",
+      "preview": "A community-led project is collecting regular observations to help track changes along the coast."
+    },
+    {
+      "id": "night-sky",
+      "title": "Local observatory welcomes visitors for a winter skywatch",
+      "author": "Rina Patel",
+      "link": "./night-sky.md",
+      "publishedAt": "2026-12-20T18:30:00Z",
+      "preview": "The public evening includes telescope viewing, a short talk, and a beginner-friendly guide to the night sky."
+    },
+    {
+      "id": "book-drive",
+      "title": "Independent bookshops coordinate a neighborhood book drive",
+      "author": "Sam Rivera",
+      "link": "./book-drive.md",
+      "publishedAt": "2026-12-19T11:00:00Z",
+      "preview": "Participating shops will collect gently used books for community reading rooms through the end of the month."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">OpenNews logo</title>
+  <desc id="description">A blue newspaper emblem with a white open page.</desc>
+  <rect width="512" height="512" fill="#eaf1f8"/>
+  <circle cx="256" cy="256" r="220" fill="#315c86"/>
+  <path d="M142 140h228a18 18 0 0 1 18 18v214a14 14 0 0 1-14 14H152a30 30 0 0 1-30-30V160a20 20 0 0 1 20-20z" fill="#fff"/>
+  <path d="M166 182h152v22H166zm0 48h184v14H166zm0 30h184v14H166z" fill="#315c86"/>
+  <rect x="166" y="306" width="82" height="54" fill="#dbe7f2"/>
+  <path d="m166 350 28-28 18 17 20-22v43h-66z" fill="#7293b2"/>
+  <path d="M268 306h82v12h-82zm0 25h82v12h-82zm0 25h62v12h-62z" fill="#a8bdcf"/>
+</svg>

@@ -12,7 +12,7 @@ A free and open source news platform which promotes freedom of expression and in
 - Should be easy for users to find new news-sources to consume.
 - Should integrate existing mainstream media, without paywalls or other access blocking.
 - User accounts should be 100% optional, and utilize zero-knowledge server side storage, or 100% client sided storage.
-- Should be cheap to host, and easy to replicate by third party's to promote proxy's of the service and block takedown attempts.
+- Should be cheap to host, and easy to replicate by third party's to promote proxy's of the service and block takedown attempts. (the frontend should be accessible via plain html, without the need for any backend processing)
 - Should be completely not-for-profit, and contain no attempts to receive payments, voluntary or otherwise from users.
 
 ### Functionality
@@ -28,7 +28,7 @@ A free and open source news platform which promotes freedom of expression and in
 Sources for the site should be loadable from any trivial server available on the wider internet, or via sources on the local network, synergised via a JSON file hosted on the root address of said server, which points to the specific markdown files which host the individual news stories.
 
 \
-The markdown files for the news-stories should contain a short (optional) header, which links to a thumbnail (if not included the story will display on the feed with no thumbnail), and a short preview for the feeds news card (if this isn't included the first X characters of the story will be used instead, where X is the maximum space available in the card) (preview text will also be cutoff on the card if provided text is too long)
+Story metadata belongs in the JSON manifest. Each story can specify its author, thumbnail, and feed preview there. If a preview is omitted, OpenNews derives one from the Markdown story text; if a thumbnail is omitted, the source logo is used when available.
 
 <br />
 
@@ -58,18 +58,77 @@ An example of a JSON source listing is shown below:
 }
 ```
 
-An example of the header of a markdown file is below
-
-```md
----
-thumbnail: https://example.org/news-story-1.png
-preview: "This story is a very important test of the news feed, so if that interests you please read"
----
-
-# Very important news story
-Very important body text.
-```
-
 ### Sanity check
 
 Apon research the closest service like the one described, would be an RSS feed, however I believe that RSS feeds are not openly accessible enough to those who are not tech-literate, and are dwarfed by larger mainstream news sites.
+
+## Running OpenNews
+
+OpenNews is a static application. Serve the repository with any static web server:
+
+```sh
+python -m http.server 4173
+```
+
+Open `http://127.0.0.1:4173/`, then use **Sources** to add a manifest URL or paste a JSON manifest. A source URL can point directly to a JSON file or to a directory; directory URLs default to `manifest.json`.
+The header version and repository link are loaded from `version.json`.
+Use **Options** to toggle dark mode or change the reading font; these preferences are stored locally in the browser.
+
+## Manifest format
+
+Both of these forms are accepted:
+
+```json
+{
+  "source": {
+    "title": "Example News",
+    "author": "Example News staff",
+    "logo": "./logo.png",
+    "key": "optional-source-key",
+    "recommendedSources": ["https://another.example/manifest.json"]
+  },
+  "stories": [
+    {
+      "id": "story-1",
+      "title": "Example story",
+      "author": "Example author",
+      "link": "./story-1.md",
+      "thumbnail": "./thumbnail.png",
+      "preview": "A short feed preview",
+      "publishedAt": "2026-12-23T10:30:00Z"
+    }
+  ]
+}
+```
+
+The optional `author` field may be set on the source or on each story. A story-level author takes precedence over the source-level author. The optional source-level `logo` (or `avatar`) appears on the source feed page and is used as the story thumbnail when no story thumbnail is provided. Relative Markdown image links resolve against the story URL. The source attribution on each story opens that source's feed within OpenNews.
+
+See [usage.md](./usage.md) for a complete publishing guide, including encrypted manifests, stories, thumbnails, and body images.
+For source structure and publishing requirements without reader-UI instructions, see [how-to-create-a-source.md](./how-to-create-a-source.md).
+
+```json
+{
+  "story-1": {
+    "title": "Example story",
+    "link": "./story-1.md"
+  }
+}
+```
+
+## Encryption
+
+Encrypted stories use versioned JSON envelopes with AES-256-GCM and PBKDF2-SHA256 key derivation:
+
+```json
+{
+  "format": "opennews-aes-gcm-v1",
+  "algorithm": "AES-GCM",
+  "kdf": "PBKDF2",
+  "iterations": 250000,
+  "salt": "base64-salt",
+  "iv": "base64-12-byte-iv",
+  "ciphertext": "base64-ciphertext"
+}
+```
+
+Keys supplied in a manifest or entered by the user are stored locally and included in exported state. Keys placed in a publicly readable manifest are not secret; use an encrypted manifest and a key entered by the reader for private sources.

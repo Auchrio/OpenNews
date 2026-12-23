@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-labelledby="title description">
+  <title id="title">OpenNews example illustration</title>
+  <desc id="description">A stylized newspaper in front of a sunrise and blue hills.</desc>
+  <rect width="1200" height="675" fill="#eef4fb"/>
+  <circle cx="900" cy="170" r="92" fill="#f3bd62"/>
+  <path d="M0 460 260 290l190 145 220-195 240 220 145-110 145 110v215H0z" fill="#9bb6d1"/>
+  <path d="m0 530 245-130 195 115 205-150 225 160 185-95 145 85v160H0z" fill="#5f85ad"/>
+  <g transform="rotate(-5 575 365)">
+    <rect x="310" y="185" width="490" height="350" rx="8" fill="#fff" stroke="#243c58" stroke-width="8"/>
+    <rect x="350" y="225" width="250" height="28" fill="#243c58"/>
+    <rect x="350" y="280" width="405" height="12" fill="#b9c9d9"/>
+    <rect x="350" y="308" width="350" height="12" fill="#b9c9d9"/>
+    <rect x="350" y="350" width="175" height="135" fill="#dbe8f3"/>
+    <path d="m350 465 65-65 42 38 55-62 13 14v95H350z" fill="#6d91b4"/>
+    <rect x="550" y="350" width="205" height="14" fill="#243c58"/>
+    <rect x="550" y="382" width="185" height="10" fill="#b9c9d9"/>
+    <rect x="550" y="406" width="205" height="10" fill="#b9c9d9"/>
+    <rect x="550" y="430" width="165" height="10" fill="#b9c9d9"/>
+    <rect x="550" y="465" width="205" height="10" fill="#b9c9d9"/>
+    <rect x="550" y="489" width="140" height="10" fill="#b9c9d9"/>
+  </g>
+</svg>
