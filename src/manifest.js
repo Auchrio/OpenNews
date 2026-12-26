@@ -68,23 +68,41 @@ function normalizeSourceInfo(value, manifestUrl) {
   };
 }
 
+function detectHtmlStory(value, link) {
+  const hints = [value.type, value.format]
+    .filter((hint) => typeof hint === "string")
+    .map((hint) => hint.trim().toLowerCase());
+  if (hints.includes("html") || hints.includes("text/html")) return true;
+  try {
+    const pathname = new URL(link).pathname.replace(/\.encrypted$/i, "");
+    return /\.html?$/i.test(pathname);
+  } catch (error) {
+    return false;
+  }
+}
+
 function normalizeStory(value, manifestUrl, index, sourceKey = "", sourceAuthor = "") {
   if (!value || typeof value !== "object") return null;
   const linkValue = value.link || value.url || value.markdown || value.story;
   const link = resolveUrl(manifestUrl, typeof linkValue === "string" ? linkValue : "");
   if (!link) return null;
+  const isHtml = detectHtmlStory(value, link);
   const title = typeof value.title === "string" && value.title.trim()
     ? value.title.trim()
     : link.split("/").filter(Boolean).pop()?.replace(/\.[^.]+$/, "") || `Untitled story ${index + 1}`;
   const thumbnail = resolveUrl(manifestUrl, typeof value.thumbnail === "string" ? value.thumbnail : "");
   const dateValue = value.publishedAt || value.date || value.published || null;
   const date = dateValue && !Number.isNaN(Date.parse(dateValue)) ? new Date(dateValue).toISOString() : null;
+  const articleUrl = resolveUrl(link, typeof value.sourceUrl === "string" ? value.sourceUrl : "") || link;
   return {
     id: typeof value.id === "string" ? value.id : `${link}:${index}`,
     title,
     link,
     thumbnail,
     preview: typeof value.preview === "string" ? value.preview : "",
+    format: isHtml ? "html" : "markdown",
+    isHtml,
+    ...(isHtml ? { sourceUrl: articleUrl } : {}),
     date,
     author: typeof value.author === "string" ? value.author : "",
     sourceAuthor,

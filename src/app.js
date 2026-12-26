@@ -9,6 +9,9 @@ let recommendations = new Map();
 let loadedSources = new Map();
 let pendingKeyAction = null;
 let pendingSourceRemovalUrl = null;
+let htmlStorySession = 0;
+let htmlStoryCleanup = null;
+let htmlReaderReturn = null;
 
 const el = (id) => document.getElementById(id);
 
@@ -221,14 +224,30 @@ function resourceMediaType(envelope, url) {
   })[extension] || "application/octet-stream";
 }
 
+function isHtmlStory(story) {
+  return story.isHtml === true || story.format === "html";
+}
+
+function htmlTextPreview(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("script, style, noscript, template").forEach((node) => node.remove());
+  const plain = (doc.body ? doc.body.textContent : "").replace(/\s+/g, " ").trim();
+  return plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
+}
+
 async function loadPreview(story, sourceUrl) {
-  if (story.preview && story.thumbnail) return story.preview;
+  const htmlStory = isHtmlStory(story);
+  if (story.preview && (story.thumbnail || htmlStory)) return story.preview;
   try {
     let text = await fetchText(story.link, !story.encrypted);
     if (story.encrypted) text = await tryDecryptText(text, story, sourceUrl);
     if (!story.preview) {
-      const plain = text.replace(/[#>*_`[\]()!-]/g, " ").replace(/\s+/g, " ").trim();
-      story.preview = plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
+      if (htmlStory) {
+        story.preview = htmlTextPreview(text) || "Open to read this story.";
+      } else {
+        const plain = text.replace(/[#>*_`[\]()!-]/g, " ").replace(/\s+/g, " ").trim();
+        story.preview = plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
+      }
     }
   } catch (error) {
     if (error.message === "KEY_REQUIRED") story.preview = "Encrypted story - decryption key required.";
@@ -297,8 +316,10 @@ async function refreshFeed() {
       sourceErrors.push(...thumbnailErrors.map((error) => `${result.source.title || source.title}: ${error}`));
       for (const story of result.stories) {
         const usesSourceLogo = !story.thumbnail && Boolean(result.source.logo);
+        const articleUrl = story.sourceUrl || story.link;
         loadedStories.push({
           ...story,
+          articleUrl,
           thumbnail: story.thumbnail || result.source.logo,
           thumbnailFromSource: usesSourceLogo,
           sourceUrl: source.url,
@@ -370,7 +391,7 @@ function renderStoryCards(stories, grid) {
     return;
   }
   grid.innerHTML = stories.map((story) => `
-    <article class="story-card">
+    <article class="story-card${story.thumbnail ? " has-thumbnail" : ""}">
       ${story.thumbnail ? `<img class="story-card-image${story.thumbnailFromSource ? " source-logo-thumbnail" : ""}" src="${escapeHtml(story.thumbnail)}" alt="" loading="lazy">` : ""}
       <div class="story-card-body">
         <div class="story-meta">
@@ -408,14 +429,485 @@ async function renderStoryContent(markdown, story) {
   return content.innerHTML;
 }
 
-async function openStory(link) {
+const URL_ATTRIBUTES = new Set([
+  "href", "src", "xlink:href", "action", "formaction", "poster", "data",
+  "background", "cite", "longdesc", "manifest", "srcset", "ping"
+]);
+
+function isJavascriptUrl(value) {
+  const normalized = String(value || "").replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+  return normalized.startsWith("javascript:") || normalized.startsWith("vbscript:");
+}
+
+function parseSrcset(value) {
+  const input = String(value || "");
+  const items = [];
+  let index = 0;
+  const isSpace = (char) => /\s/.test(char);
+  while (index < input.length) {
+    while (index < input.length && (isSpace(input[index]) || input[index] === ",")) index++;
+    if (index >= input.length) break;
+    const urlStart = index;
+    if (input.slice(index, index + 5).toLowerCase() === "data:") {
+      index += 5;
+      while (index < input.length && !isSpace(input[index]) && input[index] !== ",") index++;
+      if (input[index] === ",") index++;
+      while (index < input.length && !isSpace(input[index]) && input[index] !== ",") index++;
+    } else {
+      while (index < input.length && !isSpace(input[index]) && input[index] !== ",") index++;
+    }
+    const url = input.slice(urlStart, index);
+    while (index < input.length && isSpace(input[index])) index++;
+    const descriptorStart = index;
+    while (index < input.length && input[index] !== ",") index++;
+    const descriptor = input.slice(descriptorStart, index).trim();
+    if (url) items.push({ url, descriptor });
+  }
+  return items;
+}
+
+function srcsetUrls(value) {
+  return parseSrcset(value).map((item) => item.url);
+}
+
+function attributeHasJavascriptUrl(name, value) {
+  if (!URL_ATTRIBUTES.has(name)) return false;
+  if (name === "srcset") return srcsetUrls(value).some((url) => isJavascriptUrl(url));
+  if (name === "ping") return String(value).split(/\s+/).some((url) => isJavascriptUrl(url));
+  return isJavascriptUrl(value);
+}
+
+function isRelativeUrl(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return false;
+  return !/^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+}
+
+function cssNeedsBase(css) {
+  for (const match of css.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
+    if (isRelativeUrl(match[2])) return true;
+  }
+  for (const match of css.matchAll(/@import\s+(['"])([^'"]+)\1/gi)) {
+    if (isRelativeUrl(match[2])) return true;
+  }
+  return false;
+}
+
+function documentNeedsBase(doc) {
+  for (const element of doc.querySelectorAll("*")) {
+    for (const attribute of element.attributes) {
+      const name = attribute.name.toLowerCase();
+      if (name === "src" || name === "poster" || name === "data" || name === "background" || name === "action" || name === "formaction") {
+        if (isRelativeUrl(attribute.value)) return true;
+      } else if (name === "href") {
+        if (isRelativeUrl(attribute.value)) return true;
+      } else if (name === "srcset") {
+        if (srcsetUrls(attribute.value).some((url) => isRelativeUrl(url))) return true;
+      } else if (name === "style" && cssNeedsBase(attribute.value)) {
+        return true;
+      }
+    }
+    if (element.tagName === "STYLE" && cssNeedsBase(element.textContent || "")) return true;
+  }
+  return false;
+}
+
+function stripActiveMarkup(doc) {
+  doc.querySelectorAll("script").forEach((node) => node.remove());
+  for (const element of doc.querySelectorAll("*")) {
+    for (const attribute of [...element.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (name.startsWith("on") || attributeHasJavascriptUrl(name, attribute.value)) {
+        element.removeAttribute(attribute.name);
+      }
+    }
+  }
+}
+
+function sanitizeHtmlDocument(html, storyUrl) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  stripActiveMarkup(doc);
+  if (!doc.querySelector("base") && documentNeedsBase(doc)) {
+    const base = doc.createElement("base");
+    base.setAttribute("href", storyUrl);
+    let head = doc.head;
+    if (!head) {
+      head = doc.createElement("head");
+      doc.documentElement.prepend(head);
+    }
+    head.prepend(base);
+  }
+  return doc;
+}
+
+function serializeHtmlDocument(doc) {
+  const doctype = doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>` : "";
+  return `${doctype}${doctype ? "\n" : ""}${doc.documentElement.outerHTML}`;
+}
+
+const READER_REMOVE_SELECTOR = [
+  "script", "style", "link", "meta", "base", "title", "noscript", "template",
+  "iframe", "object", "embed", "form", "button", "input", "select", "textarea",
+  "nav", "header", "footer", "aside", "dialog", "[hidden]", "[aria-hidden=\"true\"]",
+  "[role=\"navigation\"]", "[role=\"banner\"]", "[role=\"contentinfo\"]",
+  "[role=\"complementary\"]", ".sf-hidden"
+].join(",");
+
+const READER_ALLOWED_URL_PROTOCOLS = new Set(["http:", "https:", "data:", "blob:"]);
+
+const HTML_READER_STYLES = `
+:host { display: block; max-width: 100%; overflow-wrap: anywhere; }
+* { box-sizing: border-box; }
+img, video, svg, canvas { max-width: 100%; height: auto; }
+figure { margin: 1.5em 0; }
+figcaption { margin-top: .5em; color: var(--muted, #666); font-size: .9em; }
+p, li { line-height: 1.75; }
+a { color: var(--accent, #2a7ae2); }
+h1, h2, h3, h4, h5, h6 { color: var(--ink, inherit); line-height: 1.25; margin: 1.4em 0 .5em; }
+blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid var(--line, #e8e8e8); color: var(--muted, #666); }
+pre { overflow-x: auto; padding: 12px; border-radius: 8px; background: var(--accent-soft, #f7f7f7); }
+code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+th, td { padding: 6px 10px; border: 1px solid var(--line, #e8e8e8); }
+hr { border: 0; border-top: 1px solid var(--line, #e8e8e8); }
+`;
+
+function normalizeText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function resolveReaderUrl(value, baseUrl) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return "";
+  try {
+    const resolved = new URL(trimmed, baseUrl);
+    return READER_ALLOWED_URL_PROTOCOLS.has(resolved.protocol) ? resolved.toString() : "";
+  } catch (error) {
+    return "";
+  }
+}
+
+function rewriteSrcset(value, baseUrl) {
+  return parseSrcset(value)
+    .map(({ url, descriptor }) => {
+      const resolved = resolveReaderUrl(url, baseUrl);
+      if (!resolved) return "";
+      return descriptor ? `${resolved} ${descriptor}` : resolved;
+    })
+    .filter(Boolean)
+    .join(", ");
+}
+
+function cleanupReaderContent(root, story, baseUrl) {
+  root.querySelectorAll(READER_REMOVE_SELECTOR).forEach((node) => node.remove());
+  const titleKey = normalizeText(story.title);
+  for (const heading of root.querySelectorAll("h1")) {
+    const text = normalizeText(heading.textContent);
+    if (!text || text === titleKey || text.includes(titleKey) || titleKey.includes(text)) heading.remove();
+  }
+  for (const picture of root.querySelectorAll("picture")) {
+    const img = picture.querySelector("img");
+    if (!img || img.getAttribute("src") || img.getAttribute("srcset")) continue;
+    const source = picture.querySelector("source[srcset]");
+    const candidate = source ? parseSrcset(source.getAttribute("srcset"))[0]?.url : "";
+    if (candidate) img.setAttribute("src", candidate);
+  }
+  for (const img of root.querySelectorAll("img")) {
+    let src = img.getAttribute("src");
+    if (!src) {
+      const lazy = img.getAttribute("data-src") || img.getAttribute("data-lazy-src") || img.getAttribute("data-original");
+      const srcset = img.getAttribute("srcset");
+      src = lazy || (srcset ? parseSrcset(srcset)[0]?.url : "") || "";
+    }
+    const resolved = resolveReaderUrl(src, baseUrl);
+    if (!resolved) {
+      img.remove();
+      continue;
+    }
+    img.setAttribute("src", resolved);
+    img.removeAttribute("srcset");
+    img.removeAttribute("sizes");
+    img.setAttribute("loading", "lazy");
+    img.setAttribute("decoding", "async");
+  }
+  for (const source of root.querySelectorAll("source")) {
+    const srcset = source.getAttribute("srcset");
+    const rewritten = srcset ? rewriteSrcset(srcset, baseUrl) : "";
+    if (rewritten) source.setAttribute("srcset", rewritten);
+    else source.remove();
+    source.removeAttribute("sizes");
+  }
+  for (const element of root.querySelectorAll("[src], [poster]")) {
+    for (const attr of ["src", "poster"]) {
+      if (!element.hasAttribute(attr)) continue;
+      if (element.tagName === "IMG" && attr === "src") continue;
+      const resolved = resolveReaderUrl(element.getAttribute(attr), baseUrl);
+      if (resolved) element.setAttribute(attr, resolved);
+      else element.removeAttribute(attr);
+    }
+  }
+  for (const link of root.querySelectorAll("a[href]")) {
+    const resolved = resolveReaderUrl(link.getAttribute("href"), baseUrl);
+    if (!resolved) {
+      link.removeAttribute("href");
+      continue;
+    }
+    link.setAttribute("href", resolved);
+    link.setAttribute("target", "_blank");
+    link.setAttribute("rel", "noopener noreferrer");
+  }
+  for (const element of root.querySelectorAll("*")) {
+    for (const attribute of [...element.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (
+        name === "class" || name === "id" || name === "style" ||
+        name.startsWith("data-") || name.startsWith("aria-") ||
+        name === "role" || name === "tabindex" || name === "contenteditable" ||
+        name === "draggable" || name === "autoplay"
+      ) {
+        element.removeAttribute(attribute.name);
+      }
+    }
+  }
+  return root;
+}
+
+function extractReaderContent(doc, story) {
+  const candidates = [];
+  const articleBody = doc.querySelector('section[name="articleBody"], [data-testid="article-body"], [data-testid*="article-body"]');
+  if (articleBody) candidates.push(articleBody);
+  const articles = [...doc.querySelectorAll("article")].sort((a, b) => (b.textContent || "").length - (a.textContent || "").length);
+  candidates.push(...articles);
+  const main = doc.querySelector("main");
+  if (main) candidates.push(main);
+  candidates.push(doc.body);
+  const container = candidates.find((node) => node && (node.textContent || "").trim().length > 0) || doc.body;
+  if (!container) return "";
+  const clone = container.cloneNode(true);
+  cleanupReaderContent(clone, story, story.link);
+  return clone.innerHTML.trim();
+}
+
+function renderHtmlReaderView(story, doc, returnView) {
+  const reader = el("story-reader");
+  const author = story.author || story.sourceAuthor || "";
+  const content = extractReaderContent(doc, story);
+  htmlReaderReturn = { returnView, sourceUrl: story.sourceUrl };
+  showView("reader");
+  reader.innerHTML = storyHeading(story, author);
+  if (!content) {
+    const sourceUrl = escapeHtml(story.articleUrl || story.sourceUrl || story.link);
+    reader.insertAdjacentHTML("beforeend", `<p class="error">Could not extract readable content from this story.</p><p><a href="${sourceUrl}" target="_blank" rel="noopener noreferrer">View source</a></p>`);
+    return;
+  }
+  const host = document.createElement("div");
+  host.className = "story-reader-html";
+  const shadow = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = HTML_READER_STYLES;
+  const body = document.createElement("div");
+  body.innerHTML = content;
+  shadow.append(style, body);
+  reader.append(host);
+}
+
+function setHtmlStoryInert(inert) {
+  for (const node of document.querySelectorAll(".topbar, .skip-link, #main")) {
+    node.inert = inert;
+  }
+}
+
+function teardownHtmlStory() {
+  htmlStorySession += 1;
+  if (htmlStoryCleanup) {
+    const cleanup = htmlStoryCleanup;
+    htmlStoryCleanup = null;
+    cleanup();
+  }
+  const container = el("html-reader-container");
+  if (container) container.replaceChildren();
+  document.body.classList.remove("html-story-open");
+  setHtmlStoryInert(false);
+}
+
+function closeHtmlStoryAndReturn(story, returnView) {
+  teardownHtmlStory();
+  if (returnView === "source-view" && story.sourceUrl) {
+    const route = `#source=${encodeURIComponent(story.sourceUrl)}`;
+    if (window.location.hash === route) openSourcePage(story.sourceUrl);
+    else window.location.hash = route;
+    return;
+  }
+  if (window.location.hash) window.location.hash = "";
+  showView("feed");
+}
+
+function mountHtmlStory(story, blobUrl, session, reader, returnView, storyDoc) {
+  const template = el("html-reader-template");
+  const fragment = template.content.cloneNode(true);
+  const frame = fragment.querySelector(".html-story-frame");
+  const bean = fragment.querySelector(".html-story-bean");
+  const backButton = fragment.querySelector(".html-story-bean-back");
+  const readerButton = fragment.querySelector(".html-story-bean-reader");
+  const sourceLink = fragment.querySelector(".html-story-bean-source");
+  const sourceUrl = story.articleUrl || story.sourceUrl || story.link;
+  frame.title = story.title || "Story";
+  frame.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+  sourceLink.href = sourceUrl;
+  sourceLink.target = "_blank";
+  sourceLink.rel = "noopener noreferrer";
+  el("html-reader-container").replaceChildren(fragment);
+
+  const cleanups = [];
+  const listen = (target, type, handler, options) => {
+    target.addEventListener(type, handler, options);
+    cleanups.push(() => target.removeEventListener(type, handler, options));
+  };
+  let pointerY = null;
+  let beanInteractive = false;
+  let closed = false;
+
+  const updateBean = () => {
+    if (closed) return;
+    const view = frame.contentWindow;
+    const doc = frame.contentDocument;
+    let scrollY = 0;
+    if (view) scrollY = view.scrollY || view.pageYOffset || 0;
+    if (!scrollY && doc) scrollY = doc.documentElement?.scrollTop || doc.body?.scrollTop || 0;
+    const visible = beanInteractive || scrollY < 24 || (pointerY !== null && pointerY < 48);
+    bean.classList.toggle("is-hidden", !visible);
+  };
+
+  const attachFrameListeners = () => {
+    const view = frame.contentWindow;
+    const doc = frame.contentDocument;
+    if (!view || !doc) return;
+    listen(view, "scroll", updateBean, { passive: true });
+    listen(doc, "pointermove", (event) => {
+      pointerY = event.clientY;
+      updateBean();
+    }, { passive: true });
+    const clearPointer = () => {
+      pointerY = null;
+      updateBean();
+    };
+    listen(doc, "pointerleave", clearPointer);
+    listen(doc.documentElement, "pointerleave", clearPointer);
+    listen(doc.documentElement, "pointerenter", (event) => {
+      pointerY = event.clientY;
+      updateBean();
+    });
+  };
+
+  listen(bean, "pointerenter", () => {
+    beanInteractive = true;
+    updateBean();
+  });
+  listen(bean, "pointerleave", () => {
+    beanInteractive = false;
+    updateBean();
+  });
+  listen(bean, "focusin", () => {
+    beanInteractive = true;
+    updateBean();
+  });
+  listen(bean, "focusout", (event) => {
+    if (bean.contains(event.relatedTarget)) return;
+    beanInteractive = false;
+    updateBean();
+  });
+  listen(frame, "pointerleave", () => {
+    pointerY = null;
+    updateBean();
+  });
+  listen(backButton, "click", () => {
+    if (closed) return;
+    closed = true;
+    closeHtmlStoryAndReturn(story, returnView);
+  });
+  listen(readerButton, "click", () => {
+    if (closed || session !== htmlStorySession) return;
+    closed = true;
+    const readerRoute = `#story=${encodeURIComponent(story.link)}&reader=1`;
+    if (window.location.hash !== readerRoute) history.replaceState(null, "", readerRoute);
+    teardownHtmlStory();
+    renderHtmlReaderView(story, storyDoc, returnView);
+  });
+  listen(frame, "load", () => {
+    if (closed || session !== htmlStorySession) return;
+    attachFrameListeners();
+    reader.replaceChildren();
+    document.body.classList.add("html-story-open");
+    setHtmlStoryInert(true);
+    updateBean();
+  });
+
+  htmlStoryCleanup = () => {
+    cleanups.forEach((cleanup) => cleanup());
+    URL.revokeObjectURL(blobUrl);
+  };
+  frame.src = blobUrl;
+}
+
+async function openHtmlStory(story, readerMode = false) {
+  const activeView = document.querySelector(".view.is-active");
+  const returnView = activeView ? activeView.id : "feed-view";
+  teardownHtmlStory();
+  const session = htmlStorySession;
+  showView("reader");
+  const reader = el("story-reader");
+  const author = story.author || story.sourceAuthor || "";
+  const sourceUrl = story.articleUrl || story.sourceUrl || story.link;
+  reader.innerHTML = `${storyHeading(story, author)}<p role="status">Loading story...</p>`;
+
+  const load = async () => {
+    try {
+      let text = await fetchText(story.link);
+      if (story.encrypted) text = await tryDecryptText(text, story, story.sourceUrl);
+      if (session !== htmlStorySession) return;
+      const storyDoc = sanitizeHtmlDocument(text, story.link);
+      if (readerMode) {
+        renderHtmlReaderView(story, storyDoc, returnView);
+        return;
+      }
+      const html = serializeHtmlDocument(storyDoc);
+      const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+      if (session !== htmlStorySession) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      mountHtmlStory(story, blobUrl, session, reader, returnView, storyDoc);
+    } catch (error) {
+      if (session !== htmlStorySession) return;
+      if (error.message === "KEY_REQUIRED") {
+        await openKeyDialog(`Enter the key for ${story.title}.`, keyScope(story.link), load);
+      } else {
+        const fallbackUrl = escapeHtml(sourceUrl);
+        reader.innerHTML = `${storyHeading(story, author)}<p class="error">${escapeHtml(error.message)}</p><p><a href="${fallbackUrl}" target="_blank" rel="noopener noreferrer">View source</a></p>`;
+      }
+    }
+  };
+  await load();
+}
+
+async function openStory(link, options = {}) {
   const story = loadedStories.find((item) => item.link === link);
-  if (!story) return;
-  const route = `#story=${encodeURIComponent(link)}`;
+  if (!story) {
+    teardownHtmlStory();
+    return;
+  }
+  const readerMode = Boolean(options.reader);
+  const route = `#story=${encodeURIComponent(link)}${readerMode ? "&reader=1" : ""}`;
   if (window.location.hash !== route) {
     window.location.hash = route;
     return;
   }
+  if (isHtmlStory(story)) {
+    await openHtmlStory(story, readerMode);
+    return;
+  }
+  teardownHtmlStory();
+  htmlReaderReturn = null;
   showView("reader");
   const reader = el("story-reader");
   reader.innerHTML = `${storyHeading(story, story.author || story.sourceAuthor)}<p role="status">Loading story...</p>`;
@@ -474,16 +966,20 @@ function openSourcePage(sourceUrl) {
 }
 
 async function handleRoute() {
-  const storyMatch = window.location.hash.match(/^#story=(.+)$/);
+  const storyMatch = window.location.hash.match(/^#story=([^&]+)(?:&(.+))?$/);
   const sourceMatch = window.location.hash.match(/^#source=(.+)$/);
+  htmlReaderReturn = null;
   if (storyMatch) {
+    const readerMode = new URLSearchParams(storyMatch[2] || "").get("reader") === "1";
     try {
-      await openStory(decodeURIComponent(storyMatch[1]));
+      await openStory(decodeURIComponent(storyMatch[1]), { reader: readerMode });
     } catch (error) {
+      teardownHtmlStory();
       showView("feed");
     }
     return;
   }
+  teardownHtmlStory();
   if (sourceMatch) {
     try {
       openSourcePage(decodeURIComponent(sourceMatch[1]));
@@ -645,6 +1141,14 @@ function bindEvents() {
     applyAppearance();
   });
   el("reader-back").addEventListener("click", () => {
+    const returnTarget = htmlReaderReturn;
+    htmlReaderReturn = null;
+    if (returnTarget && returnTarget.returnView === "source-view" && returnTarget.sourceUrl) {
+      const route = `#source=${encodeURIComponent(returnTarget.sourceUrl)}`;
+      if (window.location.hash === route) openSourcePage(returnTarget.sourceUrl);
+      else window.location.hash = route;
+      return;
+    }
     window.location.hash = "";
     showView("feed");
   });

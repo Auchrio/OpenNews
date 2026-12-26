@@ -56,16 +56,23 @@ Use a JSON object with a `source` object and a `stories` array:
 
 ### Story fields
 
-- `title` and `link` (recommended): story title and URL to its Markdown content.
+- `title` and `link` (recommended): story title and URL to its Markdown or HTML content.
 - `id` (optional): stable identifier unique within the source.
+- `format` or `type` (optional): set to `"html"` to mark a story as HTML. Links ending in `.html`, `.htm`, or `.html.encrypted` are also detected as HTML stories.
+- `sourceUrl` (optional, HTML stories): original article URL used by the reader's **View source** action. Falls back to `link` when omitted.
 - `author` (optional): overrides the source author.
 - `publishedAt` (optional): ISO 8601 date/time; `date` and `published` are also accepted.
-- `preview` (optional): short feed summary. If omitted, a preview is derived from the Markdown text.
+- `preview` (optional): short feed summary. If omitted, a preview is derived from the Markdown text or stripped from the HTML text.
 - `thumbnail` (optional): image shown with the story. If omitted, the source logo is used when available.
 - `key` (optional): key for an encrypted story. A key placed in a public manifest is not private.
 - `encrypted` (optional): set to `true` when the story content is an encrypted envelope. Links ending in `.encrypted` are also recognized.
 
 All relative story and thumbnail URLs are resolved from the manifest URL. A story thumbnail in the manifest takes precedence over the source logo. Story author takes precedence over the source author.
+
+### HTML stories
+
+HTML stories are self-contained `.html` or `.htm` documents (optionally encrypted with an `.encrypted` suffix). OpenNews renders them full-screen in a sandboxed frame without the OpenNews masthead. Active content—including `<script>` elements, `on*` attributes, and `javascript:` URLs—is stripped before rendering. Use `preview` and `thumbnail` in the manifest for the feed, and set `sourceUrl` when the original article is hosted elsewhere. The floating story controls offer **Back**, **Reader view** (which extracts the readable article content into the standard OpenNews reader layout), and **View source**.
+
 
 ## 3. Write story files
 

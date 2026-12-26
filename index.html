@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#17203a">
   <meta name="description" content="OpenNews - a static, private, open source news reader">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: http: blob: data:; style-src 'self'; script-src 'self' blob:; connect-src 'self' https: http:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: http: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' blob:; connect-src 'self' https: http:; font-src 'self' data: blob:; media-src 'self' data: blob: https: http:; object-src 'none'; frame-src 'self' blob: data: https: http:; base-uri 'self' blob: https: http:; form-action 'self'">
   <title>OpenNews</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -91,6 +91,16 @@
       <article id="story-reader" class="story-reader"></article>
     </section>
   </main>
+
+  <div id="html-reader-container" class="html-reader-container"></div>
+  <template id="html-reader-template">
+    <iframe class="html-story-frame" title="Story" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+    <div class="html-story-bean" role="region" aria-label="Story actions">
+      <button class="html-story-bean-back" type="button">Back</button>
+      <button class="html-story-bean-reader" type="button">Reader view</button>
+      <a class="html-story-bean-source" target="_blank" rel="noopener noreferrer">View source</a>
+    </div>
+  </template>
 
   <dialog id="add-sources-dialog" class="popup-card">
     <form id="source-form" method="dialog">
