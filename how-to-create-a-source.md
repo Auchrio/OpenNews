@@ -51,7 +51,7 @@ Use a JSON object with a `source` object and a `stories` array:
 - `description` (optional): short source description.
 - `author` (optional): default story author.
 - `logo` or `avatar` (optional): source image; used as a story thumbnail when no story thumbnail is set.
-- `recommendedSources` (optional): array of other manifest URLs.
+- `recommendedSources` (optional): array of other manifest URLs. When this source is added in the web app, OpenNews prompts the user to choose which recommended sources to add.
 - `key` (optional): key for encrypted source content. A key placed in a public manifest is visible to anyone who can fetch it; do not put a private key here.
 
 ### Story fields

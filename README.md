@@ -101,7 +101,7 @@ Both of these forms are accepted:
 }
 ```
 
-The optional `author` field may be set on the source or on each story. A story-level author takes precedence over the source-level author. The optional source-level `logo` (or `avatar`) appears on the source feed page and is used as the story thumbnail when no story thumbnail is provided. Relative Markdown image links resolve against the story URL. The source attribution on each story opens that source's feed within OpenNews.
+The optional `author` field may be set on the source or on each story. A story-level author takes precedence over the source-level author. The optional source-level `logo` (or `avatar`) appears on the source feed page and is used as the story thumbnail when no story thumbnail is provided. Relative Markdown image links resolve against the story URL. The source attribution on each story opens that source's feed within OpenNews. When a source is added in the web app, its `recommendedSources` are offered in a dialog so readers can choose which related sources to add.
 
 Stories whose `link` ends in `.html` or `.htm` (including `.html.encrypted`) are rendered as full-screen HTML stories. A manifest can also mark a story explicitly with `"format": "html"` or `"type": "html"`. HTML stories use `preview` and `thumbnail` from the manifest, and an optional `sourceUrl` points to the original article for the **View source** action (falling back to `link`). The floating story controls provide **Back**, **Reader view**, and **View source**; Reader view extracts the readable article content from the HTML story and displays it in the standard OpenNews reader layout. Story scripts and inline event handlers are stripped before display, and the HTML story runs in a script-disabled sandboxed frame.
 

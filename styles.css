@@ -103,8 +103,13 @@ input, select, textarea {
 .source-row { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
 .source-row strong, .source-row small { display: block; }
 .source-row small { margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
-.recommendations { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.recommendation { border: 1px solid var(--line); border-radius: 999px; background: var(--surface); padding: 7px 10px; color: var(--ink); }
+.recommended-sources-list { display: grid; gap: 10px; margin-top: 12px; }
+.recommended-source { display: flex; align-items: flex-start; gap: 10px; color: var(--ink); font-size: .88rem; font-weight: 400; }
+.recommended-source input[type="checkbox"] { flex: 0 0 auto; width: 16px; min-height: 0; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
+.recommended-source-body { display: grid; gap: 2px; min-width: 0; }
+.recommended-source-body strong { font-weight: 700; }
+.recommended-source-body small { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.recommended-source-added { flex: 0 0 auto; margin-left: auto; color: var(--muted); font-size: .78rem; }
 
 .story-reader { max-width: 760px; margin: 0 auto; padding: 0; background: var(--surface); border: 0; border-radius: 0; }
 .story-reader .origin { color: var(--muted); }
@@ -323,7 +328,6 @@ main {
 .panel { background: #fff; border: 0; border-bottom: 1px solid #e8e8e8; border-radius: 0; }
 .source-row { padding: 12px 0; background: #fff; border: 0; border-bottom: 1px solid #e8e8e8; border-radius: 0; }
 .source-list { gap: 0; }
-.recommendation { max-width: 100%; padding: 0; border: 0; background: transparent; color: #2a7ae2; text-decoration: underline; overflow-wrap: anywhere; }
 
 @media (max-width: 600px) {
   .header-inner { width: calc(100% - 28px); min-height: 54px; margin: 0 auto; padding: 0; }

@@ -13,11 +13,11 @@ const HTML_PREVIEW_RANGE = 16384;
 let state = loadState();
 let loadedStories = [];
 let storyIndex = new Map();
-let recommendations = new Map();
 let loadedSources = new Map();
 let sourceEntries = new Map();
 let pendingKeyAction = null;
 let pendingSourceRemovalUrl = null;
+let pendingRecommendationSourceUrl = "";
 let htmlStorySession = 0;
 let htmlStoryCleanup = null;
 let htmlReaderReturn = null;
@@ -534,9 +534,6 @@ function applySourceEntry(source, result) {
     }
   }
   if (stateChanged) saveState(state);
-  for (const recommendation of result.source.recommendedSources) {
-    recommendations.set(recommendation, recommendation);
-  }
   rebuildLoadedStories();
   renderSourceFilter();
   renderFeed();
@@ -649,7 +646,6 @@ async function refreshFeed() {
   setStatus("feed-status", "Loading sources...");
   loadedStories = [];
   storyIndex = new Map();
-  recommendations = new Map();
   loadedSources = new Map();
   sourceEntries = new Map();
   gridStates.delete("feed-grid");
@@ -694,6 +690,7 @@ async function refreshFeed() {
       : `${loadedStories.length} story/stories loaded in ${loadTime}.`,
     sourceErrors.length > 0
   );
+  promptPendingRecommendations();
 }
 
 function renderSourceFilter({ final = false } = {}) {
@@ -1488,6 +1485,88 @@ async function handleRoute() {
   }
 }
 
+function sourceHostname(url) {
+  try {
+    return new URL(url).hostname;
+  } catch (error) {
+    return url;
+  }
+}
+
+function recommendedSourcesFor(sourceUrl) {
+  const entry = sourceEntries.get(sourceUrl);
+  const raw = entry && entry.source && Array.isArray(entry.source.recommendedSources) ? entry.source.recommendedSources : [];
+  const seen = new Set();
+  const urls = [];
+  for (const recommendation of raw) {
+    const url = resolveManifestUrl(recommendation);
+    if (!url || url === sourceUrl || seen.has(url)) continue;
+    if (state.blockedSourceUrls.includes(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  return urls;
+}
+
+function openRecommendedSourcesDialog(sourceUrl, sourceTitle, recommendations) {
+  const configured = new Set(state.sources.map((source) => source.url));
+  el("recommended-sources-description").textContent =
+    `${sourceTitle || "This source"} recommends these sources. Choose which ones to add.`;
+  el("recommended-sources-list").innerHTML = recommendations.map((url) => {
+    const alreadyAdded = configured.has(url);
+    return `
+      <label class="recommended-source">
+        <input type="checkbox" name="recommended-source" value="${escapeHtml(url)}" ${alreadyAdded ? "checked disabled" : "checked"}>
+        <span class="recommended-source-body">
+          <strong>${escapeHtml(sourceHostname(url))}</strong>
+          <small>${escapeHtml(url)}</small>
+        </span>
+        ${alreadyAdded ? `<span class="recommended-source-added">✓ already added</span>` : ""}
+      </label>
+    `;
+  }).join("");
+  el("recommended-sources-dialog").dataset.sourceUrl = sourceUrl;
+  el("recommended-sources-dialog").showModal();
+}
+
+function promptPendingRecommendations() {
+  const sourceUrl = pendingRecommendationSourceUrl;
+  if (!sourceUrl) return;
+  const source = state.sources.find((item) => item.url === sourceUrl);
+  if (!source) {
+    pendingRecommendationSourceUrl = "";
+    return;
+  }
+  if (!sourceEntries.has(sourceUrl)) return;
+  pendingRecommendationSourceUrl = "";
+  const recommendations = recommendedSourcesFor(sourceUrl);
+  if (recommendations.some((recommendation) => !state.sources.some((item) => item.url === recommendation))) {
+    openRecommendedSourcesDialog(sourceUrl, source.title, recommendations);
+  }
+}
+
+function addRecommendedSources(urls, parentSourceUrl = "") {
+  const parentKey = parentSourceUrl ? findKey(sourceKeyScope(parentSourceUrl)) : "";
+  let added = 0;
+  for (const url of urls) {
+    if (!url || state.sources.some((source) => source.url === url)) continue;
+    if (state.blockedSourceUrls.includes(url)) continue;
+    state.sources.push({
+      url,
+      title: sourceHostname(url),
+      enabled: true,
+      blocked: false,
+      createdAt: new Date().toISOString()
+    });
+    if (parentKey && !findKey(sourceKeyScope(url))) {
+      rememberKey(sourceKeyScope(url), parentKey, { save: false });
+    }
+    added += 1;
+  }
+  if (added) saveState(state);
+  return added;
+}
+
 async function addSourceUrl(input) {
   const trimmed = input.trim();
   const inline = trimmed.startsWith("{");
@@ -1511,6 +1590,7 @@ async function addSourceUrl(input) {
   };
   state.sources.push(source);
   saveState(state);
+  pendingRecommendationSourceUrl = url;
   await refreshFeed();
   setStatus("source-status", "Source added.");
 }
@@ -1531,13 +1611,6 @@ function renderSources() {
       <button class="link-button" type="button" data-remove-source="${escapeHtml(source.url)}">Remove</button>
     </div>
   `).join("");
-
-  if (recommendations.size) {
-    const content = [...recommendations.keys()].filter((url) => !state.sources.some((source) => source.url === url)).map((url) =>
-      `<button class="recommendation" type="button" data-add-recommendation="${escapeHtml(url)}">Add ${escapeHtml(new URL(url).hostname)}</button>`
-    ).join("");
-    if (content) list.insertAdjacentHTML("beforeend", `<div class="panel"><h2>Recommended sources</h2><div class="recommendations">${content}</div></div>`);
-  }
 }
 
 function requestSourceRemoval(url) {
@@ -1732,10 +1805,26 @@ function bindEvents() {
     }
   });
 
+  el("recommended-sources-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const selected = [...el("recommended-sources-list").querySelectorAll('input[name="recommended-source"]:checked:not(:disabled)')]
+      .map((input) => input.value);
+    const parentSourceUrl = el("recommended-sources-dialog").dataset.sourceUrl || "";
+    el("recommended-sources-dialog").close();
+    if (!selected.length) return;
+    setStatus("source-status", "Adding recommended sources...");
+    const added = addRecommendedSources(selected, parentSourceUrl);
+    if (!added) {
+      setStatus("source-status", "Those sources are already added.");
+      return;
+    }
+    await refreshFeed();
+    setStatus("source-status", `Added ${added} recommended source${added === 1 ? "" : "s"}.`);
+  });
+
   el("source-list").addEventListener("click", async (event) => {
     const toggle = event.target.closest("[data-toggle-source]");
     const remove = event.target.closest("[data-remove-source]");
-    const recommendation = event.target.closest("[data-add-recommendation]");
     if (toggle) {
       const source = state.sources.find((item) => item.url === toggle.dataset.toggleSource);
       if (source) source.enabled = source.enabled === false;
@@ -1744,13 +1833,6 @@ function bindEvents() {
     }
     if (remove) {
       requestSourceRemoval(remove.dataset.removeSource);
-    }
-    if (recommendation) {
-      try {
-        await addSourceUrl(recommendation.dataset.addRecommendation);
-      } catch (error) {
-        setStatus("source-status", error.message, true);
-      }
     }
   });
 
