@@ -70,7 +70,7 @@ OpenNews is a static application. Serve the repository with any static web serve
 python -m http.server 4173
 ```
 
-Open `http://127.0.0.1:4173/`, then use **Sources** to add a manifest URL or paste a JSON manifest. A source URL can point directly to a JSON file or to a directory; directory URLs default to `manifest.json`.
+Open `http://127.0.0.1:4173/`, then use **Sources** to manage sources, add a manifest URL or paste a JSON manifest, and export or import your source list. A source URL can point directly to a JSON file or to a directory; directory URLs default to `manifest.json`. Use the **Search** box to filter stories by title, preview, source, or author.
 The header version and repository link are loaded from `version.json`.
 Use **Options** to toggle dark mode or change the reading font; these preferences are stored locally in the browser.
 

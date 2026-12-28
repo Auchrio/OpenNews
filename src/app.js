@@ -16,7 +16,7 @@ let storyIndex = new Map();
 let loadedSources = new Map();
 let sourceEntries = new Map();
 let pendingKeyAction = null;
-let pendingSourceRemovalUrl = null;
+let pendingSourceRemovalUrls = [];
 let pendingRecommendationSourceUrl = "";
 let htmlStorySession = 0;
 let htmlStoryCleanup = null;
@@ -33,6 +33,45 @@ let archivesLoadingAll = false;
 const gridStates = new Map();
 
 const el = (id) => document.getElementById(id);
+
+const IMAGE_PLACEHOLDER_URL = new URL("../assets/placeholder-image.svg", import.meta.url).href;
+const LOGO_PLACEHOLDER_URL = new URL("../assets/placeholder-logo.svg", import.meta.url).href;
+
+function imagePlaceholderFor(image) {
+  return image.classList.contains("source-logo-thumbnail") || image.classList.contains("source-profile-logo")
+    ? LOGO_PLACEHOLDER_URL
+    : IMAGE_PLACEHOLDER_URL;
+}
+
+function applyImageFallback(image) {
+  const fallback = imagePlaceholderFor(image);
+  image.classList.remove("image-loading");
+  image.classList.add("image-error");
+  if (image.src !== fallback) image.src = fallback;
+}
+
+function trackImage(image) {
+  if (!image || image.dataset.imageTracked === "1") return;
+  image.dataset.imageTracked = "1";
+  image.addEventListener("load", () => {
+    if (image.classList.contains("image-error")) return;
+    image.classList.remove("image-loading");
+  });
+  image.addEventListener("error", () => {
+    if (image.src === imagePlaceholderFor(image)) return;
+    applyImageFallback(image);
+  });
+  if (!image.getAttribute("src") || !image.complete) return;
+  if (image.naturalWidth > 0) image.classList.remove("image-loading");
+  else applyImageFallback(image);
+}
+
+function trackImages(root) {
+  root.querySelectorAll("img").forEach((image) => {
+    image.classList.add("image-loading");
+    trackImage(image);
+  });
+}
 
 function rebuildKeyIndex() {
   keyIndex = new Map();
@@ -708,6 +747,8 @@ function renderSourceFilter({ final = false } = {}) {
 function renderFeed({ reset = false, limit } = {}) {
   let stories = [...loadedStories];
   if (state.prefs.sourceFilter) stories = stories.filter((story) => story.sourceUrl === state.prefs.sourceFilter);
+  const query = (state.prefs.search || "").trim();
+  if (query) stories = stories.filter((story) => storyMatchesSearch(story, query));
   const grid = el("feed-grid");
   const current = gridStates.get(grid.id);
   const effectiveLimit = reset ? PAGE_SIZE : (limit != null && limit > 0 ? limit : (current && current.limit > 0 ? current.limit : PAGE_SIZE));
@@ -721,6 +762,11 @@ function renderSourcePageGrid({ limit } = {}) {
   const effectiveLimit = limit != null && limit > 0 ? limit : (current && current.limit > 0 ? current.limit : PAGE_SIZE);
   const stories = loadedStories.filter((story) => story.sourceUrl === activeSourcePageUrl);
   renderStoryGrid(grid, filterAndSortStories(stories), { limit: effectiveLimit, scope: activeSourcePageUrl });
+}
+
+function storyMatchesSearch(story, query) {
+  const haystack = `${story.title || ""} ${story.preview || ""} ${story.sourceTitle || ""} ${story.author || ""} ${story.sourceAuthor || ""}`.toLowerCase();
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every((term) => haystack.includes(term));
 }
 
 function filterAndSortStories(stories) {
@@ -748,12 +794,11 @@ function storyCardHtml(story) {
   const dateLabel = story.date ? (story.dateLabel || new Date(story.date).toLocaleDateString()) : "Undated";
   return `
     <article class="story-card${story.thumbnail ? " has-thumbnail" : ""}" data-story-card="${escapeHtml(story.link)}">
-      ${story.thumbnail ? `<img class="story-card-image${story.thumbnailFromSource ? " source-logo-thumbnail" : ""}" src="${escapeHtml(story.thumbnail)}" alt="" loading="lazy" decoding="async">` : ""}
+      ${story.thumbnail ? `<img class="story-card-image image-loading${story.thumbnailFromSource ? " source-logo-thumbnail" : ""}" src="${escapeHtml(story.thumbnail)}" alt="" loading="lazy" decoding="async">` : ""}
       <div class="story-card-body">
         <div class="story-meta">
           <a class="story-source-link" href="#source=${encodeURIComponent(story.sourceUrl)}">${escapeHtml(story.sourceTitle)}</a>
           <time datetime="${escapeHtml(story.date || "")}">${escapeHtml(dateLabel)}</time>
-          <button class="link-button story-manage-source" type="button" data-manage-source="${escapeHtml(story.sourceUrl)}">Manage source</button>
         </div>
         <h2><button class="story-link" type="button" data-story="${escapeHtml(story.link)}">${escapeHtml(story.title)}</button></h2>
         <p class="story-preview">${escapeHtml(story.preview || "")}</p>
@@ -809,6 +854,7 @@ function renderStoryGrid(grid, stories, { limit = PAGE_SIZE, scope = "" } = {}) 
   const loadMore = (moreLocal || moreArchives) ? loadMoreButtonHtml(grid.id, moreLocal, stories.length - shown) : "";
   gridStates.set(grid.id, { stories, limit: shown, scope, loading: false });
   grid.innerHTML = stories.slice(0, shown).map(storyCardHtml).join("") + loadMore;
+  trackImages(grid);
   observeGrid(grid);
 }
 
@@ -855,15 +901,20 @@ function updateStoryCard(story) {
     if (story.thumbnail) {
       if (!image) {
         image = document.createElement("img");
-        image.className = "story-card-image";
+        image.className = "story-card-image image-loading";
         image.alt = "";
         image.loading = "lazy";
         image.decoding = "async";
         card.classList.add("has-thumbnail");
         card.prepend(image);
+        trackImage(image);
       }
-      if (image.getAttribute("src") !== story.thumbnail) image.src = story.thumbnail;
       image.classList.toggle("source-logo-thumbnail", Boolean(story.thumbnailFromSource));
+      if (image.getAttribute("src") !== story.thumbnail) {
+        image.classList.remove("image-error");
+        image.classList.add("image-loading");
+        image.src = story.thumbnail;
+      }
     } else if (image) {
       image.remove();
       card.classList.remove("has-thumbnail");
@@ -903,7 +954,7 @@ async function loadMoreStories(gridId) {
 
 function storyHeading(story, author) {
   const thumbnail = story.thumbnail
-    ? `<img class="story-hero" src="${escapeHtml(story.thumbnail)}" alt="${escapeHtml(`${story.title} thumbnail`)}">`
+    ? `<img class="story-hero image-loading" src="${escapeHtml(story.thumbnail)}" alt="${escapeHtml(`${story.title} thumbnail`)}">`
     : "";
   const sourcePage = `#source=${encodeURIComponent(story.sourceUrl)}`;
   return `${thumbnail}<h1 id="reader-title">${escapeHtml(story.title)}</h1><p class="story-byline"><span>By ${escapeHtml(author || "Author not specified")}</span><span aria-hidden="true">·</span><a href="${sourcePage}">${escapeHtml(story.sourceTitle)} source</a></p>`;
@@ -1190,6 +1241,7 @@ function renderHtmlReaderView(story, doc, returnView) {
   htmlReaderReturn = { returnView, sourceUrl: story.sourceUrl };
   showView("reader");
   reader.innerHTML = storyHeading(story, author);
+  trackImages(reader);
   if (!content) {
     const sourceUrl = escapeHtml(story.articleUrl || story.sourceUrl || story.link);
     reader.insertAdjacentHTML("beforeend", `<p class="error">Could not extract readable content from this story.</p><p><a href="${sourceUrl}" target="_blank" rel="noopener noreferrer">View source</a></p>`);
@@ -1354,6 +1406,7 @@ async function openHtmlStory(story, readerMode = false) {
   const author = story.author || story.sourceAuthor || "";
   const sourceUrl = story.articleUrl || story.sourceUrl || story.link;
   reader.innerHTML = `${storyHeading(story, author)}<p role="status">Loading story...</p>`;
+  trackImages(reader);
 
   const load = async () => {
     try {
@@ -1379,6 +1432,7 @@ async function openHtmlStory(story, readerMode = false) {
       } else {
         const fallbackUrl = escapeHtml(sourceUrl);
         reader.innerHTML = `${storyHeading(story, author)}<p class="error">${escapeHtml(error.message)}</p><p><a href="${fallbackUrl}" target="_blank" rel="noopener noreferrer">View source</a></p>`;
+        trackImages(reader);
       }
     }
   };
@@ -1406,6 +1460,7 @@ async function openStory(link, options = {}) {
   showView("reader");
   const reader = el("story-reader");
   reader.innerHTML = `${storyHeading(story, story.author || story.sourceAuthor)}<p role="status">Loading story...</p>`;
+  trackImages(reader);
 
   const load = async (password) => {
     try {
@@ -1417,6 +1472,7 @@ async function openStory(link, options = {}) {
       updateStoryCard(story);
       const storyContent = await renderStoryContent(bodyWithoutDuplicateTitle, story);
       reader.innerHTML = `${storyHeading(story, author)}${storyContent}`;
+      trackImages(reader);
     } catch (error) {
       if (error.message === "KEY_REQUIRED") {
         await openKeyDialog(`Enter the key for ${story.title}.`, keyScope(story.link), load);
@@ -1444,10 +1500,16 @@ function openSourcePage(sourceUrl) {
   removeButton.hidden = !configuredSource;
   const logo = el("source-page-logo");
   if (source?.logo) {
-    logo.src = source.logo;
+    if (logo.getAttribute("src") !== source.logo) {
+      logo.classList.remove("image-error");
+      logo.classList.add("image-loading");
+      logo.src = source.logo;
+    }
     logo.alt = `${title} logo`;
     logo.hidden = false;
+    trackImage(logo);
   } else {
+    logo.classList.remove("image-loading", "image-error");
     logo.removeAttribute("src");
     logo.alt = "";
     logo.hidden = true;
@@ -1595,43 +1657,65 @@ async function addSourceUrl(input) {
   setStatus("source-status", "Source added.");
 }
 
+const TRASH_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4l1-2zm-3 6h12l-1 12H7L6 9zm4 2v8h1v-8h-1zm4 0v8h1v-8h-1z"/></svg>`;
+
 function renderSources() {
   const list = el("source-list");
   if (!state.sources.length) {
     list.innerHTML = `<div class="panel"><p>No sources configured yet.</p></div>`;
-    return;
+  } else {
+    list.innerHTML = state.sources.map((source) => {
+      const enabled = source.enabled !== false;
+      return `
+        <div class="source-row${enabled ? "" : " is-disabled"}">
+          <input class="source-toggle" type="checkbox" data-toggle-source="${escapeHtml(source.url)}" ${enabled ? "checked" : ""} aria-label="${enabled ? "Disable" : "Enable"} ${escapeHtml(source.title || source.url)}">
+          <div class="source-row-info">
+            <strong>${escapeHtml(source.title)}</strong>
+            <small>${escapeHtml(source.url)}</small>
+          </div>
+          <button class="icon-button danger" type="button" data-remove-source="${escapeHtml(source.url)}" title="Remove source" aria-label="Remove ${escapeHtml(source.title || source.url)}">${TRASH_ICON}</button>
+        </div>
+      `;
+    }).join("");
   }
-  list.innerHTML = state.sources.map((source) => `
-    <div class="source-row">
-      <div>
-        <strong>${escapeHtml(source.title)}</strong>
-        <small>${escapeHtml(source.url)}</small>
-      </div>
-      <button class="link-button" type="button" data-toggle-source="${escapeHtml(source.url)}">${source.enabled === false ? "Enable" : "Disable"}</button>
-      <button class="link-button" type="button" data-remove-source="${escapeHtml(source.url)}">Remove</button>
-    </div>
-  `).join("");
+  const enabledCount = state.sources.filter((source) => source.enabled !== false).length;
+  const toggleAll = el("sources-toggle-all");
+  toggleAll.disabled = !state.sources.length;
+  toggleAll.checked = state.sources.length > 0 && enabledCount === state.sources.length;
+  toggleAll.indeterminate = enabledCount > 0 && enabledCount < state.sources.length;
+  el("sources-remove-disabled").disabled = !state.sources.some((source) => source.enabled === false);
 }
 
 function requestSourceRemoval(url) {
-  const source = state.sources.find((item) => item.url === url);
-  if (!source) return;
-  pendingSourceRemovalUrl = url;
-  el("remove-source-message").textContent =
-    `Remove ${source.title || source.url} from your sources? Its stories and saved encryption key will be removed from this browser.`;
+  requestSourcesRemoval([url]);
+}
+
+function requestSourcesRemoval(urls) {
+  const targets = (Array.isArray(urls) ? urls : [urls]).filter((url) => state.sources.some((item) => item.url === url));
+  if (!targets.length) return;
+  pendingSourceRemovalUrls = targets;
+  if (targets.length === 1) {
+    const source = state.sources.find((item) => item.url === targets[0]);
+    el("remove-source-message").textContent =
+      `Remove ${source.title || source.url} from your sources? Its stories and saved encryption key will be removed from this browser.`;
+  } else {
+    el("remove-source-message").textContent =
+      `Remove ${targets.length} sources from your sources? Their stories and saved encryption keys will be removed from this browser.`;
+  }
   el("remove-source-dialog").showModal();
 }
 
-async function removeSource(url) {
-  const source = state.sources.find((item) => item.url === url);
-  if (!source) throw new Error("This source is no longer configured.");
-  state.sources = state.sources.filter((item) => item.url !== url);
-  state.keys = state.keys.filter((item) => item.scope !== sourceKeyScope(url));
+async function removeSources(urls) {
+  const targets = new Set(urls);
+  if (!targets.size) throw new Error("This source is no longer configured.");
+  const scopes = new Set([...targets].map((url) => sourceKeyScope(url)));
+  state.sources = state.sources.filter((item) => !targets.has(item.url));
+  state.keys = state.keys.filter((item) => !scopes.has(item.scope));
   rebuildKeyIndex();
-  if (state.prefs.sourceFilter === url) state.prefs.sourceFilter = "";
-  if (activeSourcePageUrl === url) activeSourcePageUrl = "";
+  if (targets.has(state.prefs.sourceFilter)) state.prefs.sourceFilter = "";
+  if (targets.has(activeSourcePageUrl)) activeSourcePageUrl = "";
   saveState(state);
-  pendingSourceRemovalUrl = null;
+  pendingSourceRemovalUrls = [];
   el("remove-source-dialog").close();
   window.location.hash = "";
   showView("feed");
@@ -1641,37 +1725,21 @@ async function removeSource(url) {
 function bindEvents() {
   window.addEventListener("hashchange", handleRoute);
   el("sources-menu-button").addEventListener("click", () => {
-    const menu = el("sources-menu");
-    const isOpen = !menu.hidden;
-    menu.hidden = isOpen;
-    el("sources-menu-button").setAttribute("aria-expanded", String(!isOpen));
     el("options-menu").hidden = true;
     el("options-button").setAttribute("aria-expanded", "false");
+    el("sources-dialog").showModal();
   });
   el("options-button").addEventListener("click", () => {
     const menu = el("options-menu");
     const isOpen = !menu.hidden;
     menu.hidden = isOpen;
     el("options-button").setAttribute("aria-expanded", String(!isOpen));
-    el("sources-menu").hidden = true;
-    el("sources-menu-button").setAttribute("aria-expanded", "false");
   });
   const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
   colorScheme.addEventListener("change", () => {
     if (state.prefs.theme === "system") applyAppearance();
   });
-  document.querySelectorAll("[data-open-popup]").forEach((button) => button.addEventListener("click", () => {
-    el("sources-menu").hidden = true;
-    el("sources-menu-button").setAttribute("aria-expanded", "false");
-    el("options-menu").hidden = true;
-    el("options-button").setAttribute("aria-expanded", "false");
-    el(button.dataset.openPopup).showModal();
-  }));
   document.addEventListener("click", (event) => {
-    if (!event.target.closest(".source-menu")) {
-      el("sources-menu").hidden = true;
-      el("sources-menu-button").setAttribute("aria-expanded", "false");
-    }
     if (!event.target.closest(".options-menu")) {
       el("options-menu").hidden = true;
       el("options-button").setAttribute("aria-expanded", "false");
@@ -1679,20 +1747,18 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    el("sources-menu").hidden = true;
-    el("sources-menu-button").setAttribute("aria-expanded", "false");
     el("options-menu").hidden = true;
     el("options-button").setAttribute("aria-expanded", "false");
   });
   document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => el(button.dataset.closeDialog).close()));
   el("remove-source-dialog").addEventListener("close", () => {
-    pendingSourceRemovalUrl = null;
+    pendingSourceRemovalUrls = [];
   });
   el("remove-source-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!pendingSourceRemovalUrl) return;
+    if (!pendingSourceRemovalUrls.length) return;
     try {
-      await removeSource(pendingSourceRemovalUrl);
+      await removeSources(pendingSourceRemovalUrls);
     } catch (error) {
       setStatus("feed-status", `Could not remove source: ${error.message}`, true);
     }
@@ -1727,13 +1793,19 @@ function bindEvents() {
     showView("feed");
   });
   el("clear-filters").addEventListener("click", () => {
-    state.prefs = { ...state.prefs, sort: "newest", dateMode: "latest", sourceFilter: "", dateStart: "", dateEnd: "" };
+    state.prefs = { ...state.prefs, sort: "newest", dateMode: "latest", sourceFilter: "", search: "", dateStart: "", dateEnd: "" };
     el("source-filter").value = "";
+    el("search-filter").value = "";
     el("sort-filter").value = "latest";
     saveState(state);
     renderFeed({ reset: true });
   });
   el("source-filter").addEventListener("change", (event) => { state.prefs.sourceFilter = event.target.value; saveState(state); renderFeed({ reset: true }); });
+  el("search-filter").addEventListener("input", (event) => {
+    state.prefs.search = event.target.value;
+    saveState(state);
+    renderFeed({ reset: true });
+  });
   el("sort-filter").addEventListener("change", (event) => {
     const mode = event.target.value;
     if (mode === "latest" || mode === "oldest") {
@@ -1781,14 +1853,6 @@ function bindEvents() {
       loadMoreStories(loadMoreButton.dataset.loadMore);
       return;
     }
-    const manageButton = event.target.closest("[data-manage-source]");
-    if (manageButton) {
-      const sourceUrl = manageButton.dataset.manageSource;
-      const route = `#source=${encodeURIComponent(sourceUrl)}`;
-      if (window.location.hash === route) openSourcePage(sourceUrl);
-      else window.location.hash = route;
-      return;
-    }
     const button = event.target.closest("[data-story]");
     if (button) openStory(button.dataset.story);
   };
@@ -1822,18 +1886,27 @@ function bindEvents() {
     setStatus("source-status", `Added ${added} recommended source${added === 1 ? "" : "s"}.`);
   });
 
-  el("source-list").addEventListener("click", async (event) => {
-    const toggle = event.target.closest("[data-toggle-source]");
+  el("sources-toggle-all").addEventListener("change", async (event) => {
+    const enabled = event.target.checked;
+    for (const source of state.sources) source.enabled = enabled;
+    saveState(state);
+    await refreshFeed();
+  });
+  el("sources-remove-disabled").addEventListener("click", () => {
+    requestSourcesRemoval(state.sources.filter((source) => source.enabled === false).map((source) => source.url));
+  });
+  el("source-list").addEventListener("change", async (event) => {
+    const toggle = event.target.closest("input[data-toggle-source]");
+    if (!toggle) return;
+    const source = state.sources.find((item) => item.url === toggle.dataset.toggleSource);
+    if (!source) return;
+    source.enabled = toggle.checked;
+    saveState(state);
+    await refreshFeed();
+  });
+  el("source-list").addEventListener("click", (event) => {
     const remove = event.target.closest("[data-remove-source]");
-    if (toggle) {
-      const source = state.sources.find((item) => item.url === toggle.dataset.toggleSource);
-      if (source) source.enabled = source.enabled === false;
-      saveState(state);
-      await refreshFeed();
-    }
-    if (remove) {
-      requestSourceRemoval(remove.dataset.removeSource);
-    }
+    if (remove) requestSourceRemoval(remove.dataset.removeSource);
   });
 
   el("export-button").addEventListener("click", () => {
@@ -1889,6 +1962,7 @@ function setupObservers() {
 
 function hydratePreferences() {
   el("source-filter").value = state.prefs.sourceFilter || "";
+  el("search-filter").value = state.prefs.search || "";
   el("date-start").value = state.prefs.dateStart || "";
   el("date-end").value = state.prefs.dateEnd || "";
   const dateMode = state.prefs.dateStart || state.prefs.dateEnd

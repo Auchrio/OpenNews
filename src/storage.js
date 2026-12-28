@@ -3,6 +3,7 @@ const STATE_KEY = "opennews.state.v1";
 const defaultPreferences = () => ({
   sort: "newest",
   sourceFilter: "",
+  search: "",
   dateStart: "",
   dateEnd: "",
   theme: "system",
