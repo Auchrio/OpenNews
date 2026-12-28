@@ -14,7 +14,13 @@ function base64ToBytes(value) {
   return bytes;
 }
 
+const derivedKeyCache = new Map();
+const MAX_DERIVED_KEYS = 64;
+
 async function deriveKey(password, salt) {
+  const cacheKey = `${password}\u0000${bytesToBase64(salt)}`;
+  const cached = derivedKeyCache.get(cacheKey);
+  if (cached) return cached;
   const base = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(password),
@@ -22,13 +28,18 @@ async function deriveKey(password, salt) {
     false,
     ["deriveKey"]
   );
-  return crypto.subtle.deriveKey(
+  const key = await crypto.subtle.deriveKey(
     { name: "PBKDF2", salt, iterations: ITERATIONS, hash: "SHA-256" },
     base,
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"]
   );
+  if (derivedKeyCache.size >= MAX_DERIVED_KEYS) {
+    derivedKeyCache.delete(derivedKeyCache.keys().next().value);
+  }
+  derivedKeyCache.set(cacheKey, key);
+  return key;
 }
 
 export async function encryptText(password, plaintext) {

@@ -2,30 +2,97 @@ import { loadState, saveState, makeExport, validateExport } from "./storage.js";
 import { normalizeManifest, resolveManifestUrl } from "./manifest.js";
 import { renderMarkdown } from "./markdown.js";
 import { decryptEnvelope, decryptResource } from "./crypto.js";
+import { getCachedManifest, setCachedManifest, getCachedPreview, setCachedPreview, prunePreviewCache } from "./cache.js";
+import { createTaskPool } from "./tasks.js";
+
+const PAGE_SIZE = 60;
+const HYDRATION_CONCURRENCY = 4;
+const MARKDOWN_PREVIEW_RANGE = 2048;
+const HTML_PREVIEW_RANGE = 16384;
 
 let state = loadState();
 let loadedStories = [];
+let storyIndex = new Map();
 let recommendations = new Map();
 let loadedSources = new Map();
+let sourceEntries = new Map();
 let pendingKeyAction = null;
 let pendingSourceRemovalUrl = null;
 let htmlStorySession = 0;
 let htmlStoryCleanup = null;
 let htmlReaderReturn = null;
+let keyIndex = new Map();
+let refreshGeneration = 0;
+let refreshAbort = null;
+let previewPool = createTaskPool(HYDRATION_CONCURRENCY);
+let cardObserver = null;
+let loadMoreObserver = null;
+let activeSourcePageUrl = "";
+let archiveLoadPromise = null;
+let archivesLoadingAll = false;
+const gridStates = new Map();
 
 const el = (id) => document.getElementById(id);
 
-async function fetchText(url, range = false) {
-  const options = range ? { headers: { Range: "bytes=0-20479" } } : {};
-  const response = await fetch(url, options);
-  if (!response.ok) throw new Error(`Could not load ${url} (${response.status})`);
-  return response.text();
+function rebuildKeyIndex() {
+  keyIndex = new Map();
+  for (const item of state.keys) {
+    if (item && typeof item.scope === "string" && typeof item.value === "string") keyIndex.set(item.scope, item.value);
+  }
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Could not load source (${response.status})`);
-  return response.json();
+function findKey(scope) {
+  return keyIndex.get(scope) || "";
+}
+
+function rememberKey(scope, value, { save = true } = {}) {
+  if (!scope || typeof value !== "string" || !value) return;
+  if (keyIndex.get(scope) === value) return;
+  keyIndex.set(scope, value);
+  state.keys = state.keys.filter((item) => item.scope !== scope);
+  state.keys.push({ scope, value, createdAt: new Date().toISOString(), format: "opennews-aes-gcm-v1" });
+  if (save) saveState(state);
+}
+
+async function readResponseText(response, limitBytes) {
+  if (!response.body || typeof response.body.getReader !== "function") return response.text();
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let completed = false;
+  try {
+    while (total < limitBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || !value.length) continue;
+      const remaining = limitBytes - total;
+      const chunk = value.length > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total >= limitBytes) break;
+    }
+  } finally {
+    if (!completed) reader.cancel().catch(() => {});
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return new TextDecoder().decode(combined);
+}
+
+async function fetchText(url, { rangeBytes = 0, signal } = {}) {
+  const options = { signal };
+  if (rangeBytes > 0) options.headers = { Range: `bytes=0-${rangeBytes - 1}` };
+  const response = await fetch(url, options);
+  if (!response.ok) throw new Error(`Could not load ${url} (${response.status})`);
+  if (rangeBytes <= 0) return response.text();
+  return readResponseText(response, rangeBytes);
 }
 
 function setStatus(id, message, isError = false) {
@@ -78,10 +145,10 @@ function showView(name) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
 function escapeHtml(value) {
-  const node = document.createElement("div");
-  node.textContent = String(value == null ? "" : value);
-  return node.innerHTML;
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
 }
 
 function keyScope(url) {
@@ -90,11 +157,6 @@ function keyScope(url) {
 
 function sourceKeyScope(url) {
   return `source:${url}`;
-}
-
-function findKey(scope) {
-  const item = state.keys.find((keyItem) => keyItem.scope === scope);
-  return item ? item.value : "";
 }
 
 async function openKeyDialog(description, scope, action) {
@@ -115,40 +177,122 @@ el("key-form").addEventListener("submit", async (event) => {
   const password = el("key-input").value;
   if (!pendingKeyAction) return;
   const { scope, action } = pendingKeyAction;
-  state.keys = state.keys.filter((item) => item.scope !== scope);
-  state.keys.push({ scope, value: password, createdAt: new Date().toISOString(), format: "opennews-aes-gcm-v1" });
-  saveState(state);
+  rememberKey(scope, password);
   pendingKeyAction = null;
   el("key-dialog").close();
   await action(password);
 });
 
-async function loadManifestSource(source) {
-  if (source.blocked || !source.enabled) return { stories: [], source: { title: source.title, recommendedSources: [] }, errors: [] };
-  let manifestUrl = source.url;
-  let text;
-  if (source.inlineJson) {
-    text = source.inlineJson;
-  } else {
-    const response = await fetch(manifestUrl);
-    if (!response.ok) throw new Error(`Could not load source (${response.status})`);
-    text = await response.text();
+function parseManifestJson(contents) {
+  try {
+    return JSON.parse(contents);
+  } catch (error) {
+    throw new Error("The source contains invalid JSON.");
   }
-  const parseManifest = (contents) => {
-    try {
-      return JSON.parse(contents);
-    } catch (error) {
-      throw new Error("The source contains invalid JSON.");
-    }
-  };
-  let manifest = parseManifest(text);
+}
+
+async function parseManifestText(source, text) {
+  const manifestUrl = source.url;
+  let manifest = parseManifestJson(text);
   if (manifest && manifest.format === "opennews-aes-gcm-v1") {
-    text = await tryDecryptText(text, { link: manifestUrl, key: "" }, source.url);
-    manifest = parseManifest(text);
+    const decrypted = await tryDecryptText(text, { link: manifestUrl, key: "" }, manifestUrl);
+    manifest = parseManifestJson(decrypted);
   }
   const baseUrl = source.inlineJson ? window.location.href : manifestUrl;
   const normalized = normalizeManifest(manifest, baseUrl);
   return { ...normalized, inlineJson: Boolean(source.inlineJson) };
+}
+
+async function parseArchiveText(source, archiveUrl, text) {
+  let value = parseManifestJson(text);
+  if (value && value.format === "opennews-aes-gcm-v1") {
+    const decrypted = await tryDecryptText(text, { link: archiveUrl, key: "" }, source.url);
+    value = parseManifestJson(decrypted);
+  }
+  const manifest = Array.isArray(value) ? { stories: value } : value;
+  return normalizeManifest(manifest, archiveUrl).stories;
+}
+
+async function loadArchiveSource(source, archiveUrl, signal) {
+  const cached = await getCachedManifest(archiveUrl);
+  if (cached) {
+    try {
+      return await parseArchiveText(source, archiveUrl, cached.text);
+    } catch (error) {
+      if (error.message === "KEY_REQUIRED") throw error;
+    }
+  }
+  const response = await fetch(archiveUrl, { signal });
+  if (!response.ok) throw new Error(`Could not load archive (${response.status})`);
+  const text = await response.text();
+  const stories = await parseArchiveText(source, archiveUrl, text);
+  setCachedManifest(archiveUrl, {
+    text,
+    etag: response.headers.get("ETag") || "",
+    lastModified: response.headers.get("Last-Modified") || "",
+    fetchedAt: Date.now()
+  }).catch(() => {});
+  return stories;
+}
+
+async function loadSourceWithCache(source, generation, signal) {
+  if (source.inlineJson) {
+    const result = await parseManifestText(source, source.inlineJson);
+    if (generation !== refreshGeneration) return;
+    applySourceEntry(source, result);
+    return;
+  }
+  const manifestUrl = source.url;
+  let cached = null;
+  try {
+    cached = await getCachedManifest(manifestUrl);
+  } catch (error) {
+    cached = null;
+  }
+  let cachedResult = null;
+  if (cached) {
+    try {
+      cachedResult = await parseManifestText(source, cached.text);
+    } catch (error) {
+      if (error.message === "KEY_REQUIRED") throw error;
+      cachedResult = null;
+    }
+  }
+  if (cachedResult) {
+    if (generation !== refreshGeneration) return;
+    applySourceEntry(source, cachedResult, { fromCache: true });
+  }
+  const headers = {};
+  if (cachedResult && cached && cached.etag) headers["If-None-Match"] = cached.etag;
+  if (cachedResult && cached && cached.lastModified) headers["If-Modified-Since"] = cached.lastModified;
+  let response;
+  try {
+    response = await fetch(manifestUrl, { headers, signal });
+  } catch (error) {
+    if (signal.aborted) return;
+    if (cachedResult) return;
+    throw error;
+  }
+  if (response.status === 304) {
+    if (cachedResult) return;
+    throw new Error("Could not load source (304)");
+  }
+  if (!response.ok) {
+    if (cachedResult) return;
+    throw new Error(`Could not load source (${response.status})`);
+  }
+  const text = await response.text();
+  if (generation !== refreshGeneration) return;
+  const etag = response.headers.get("ETag") || "";
+  const lastModified = response.headers.get("Last-Modified") || "";
+  if (cachedResult && cached && cached.text === text) {
+    setCachedManifest(manifestUrl, { text, etag, lastModified, fetchedAt: Date.now() }).catch(() => {});
+    return;
+  }
+  const result = await parseManifestText(source, text);
+  if (generation !== refreshGeneration) return;
+  setCachedManifest(manifestUrl, { text, etag, lastModified, fetchedAt: Date.now() }).catch(() => {});
+  applySourceEntry(source, result);
 }
 
 async function tryDecryptText(text, story, sourceUrl) {
@@ -170,12 +314,7 @@ async function tryDecryptText(text, story, sourceUrl) {
   }
   if (story.key) {
     try {
-      const result = await decryptEnvelope(story.key, envelope);
-      const scope = story.sourceKey && story.key === story.sourceKey ? sourceKeyScope(sourceUrl) : keyScope(story.link);
-      state.keys = state.keys.filter((item) => item.scope !== scope);
-      state.keys.push({ scope, value: story.key, createdAt: new Date().toISOString(), format: "opennews-aes-gcm-v1" });
-      saveState(state);
-      return result;
+      return await decryptEnvelope(story.key, envelope);
     } catch (error) {
       // The manifest key is incorrect; prompt the user.
     }
@@ -196,12 +335,7 @@ async function decryptStoryResource(envelope, story, sourceUrl) {
   }
   if (story.key) {
     try {
-      const bytes = await decryptResource(story.key, envelope);
-      const scope = story.sourceKey && story.key === story.sourceKey ? sourceKeyScope(sourceUrl) : keyScope(story.link);
-      state.keys = state.keys.filter((item) => item.scope !== scope);
-      state.keys.push({ scope, value: story.key, createdAt: new Date().toISOString(), format: "opennews-aes-gcm-v1" });
-      saveState(state);
-      return bytes;
+      return await decryptResource(story.key, envelope);
     } catch (error) {
       // The manifest key is incorrect; request a key from the user.
     }
@@ -235,32 +369,53 @@ function htmlTextPreview(html) {
   return plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
 }
 
-async function loadPreview(story, sourceUrl) {
-  const htmlStory = isHtmlStory(story);
-  if (story.preview && (story.thumbnail || htmlStory)) return story.preview;
-  try {
-    let text = await fetchText(story.link, !story.encrypted);
-    if (story.encrypted) text = await tryDecryptText(text, story, sourceUrl);
-    if (!story.preview) {
-      if (htmlStory) {
-        story.preview = htmlTextPreview(text) || "Open to read this story.";
-      } else {
-        const plain = text.replace(/[#>*_`[\]()!-]/g, " ").replace(/\s+/g, " ").trim();
-        story.preview = plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
-      }
-    }
-  } catch (error) {
-    if (error.message === "KEY_REQUIRED") story.preview = "Encrypted story - decryption key required.";
-  }
-  return story.preview || "Open to read this story.";
+function markdownTextPreview(text) {
+  const plain = String(text || "").replace(/[#>*_`[\]()!-]/g, " ").replace(/\s+/g, " ").trim();
+  return plain.slice(0, 180) + (plain.length > 180 ? "..." : "");
 }
 
-async function loadEncryptedThumbnail(story, sourceUrl) {
+function encryptedStoryHasKey(story, sourceUrl) {
+  return Boolean(story.key || findKey(keyScope(story.link)) || findKey(sourceKeyScope(sourceUrl)));
+}
+
+async function fetchDerivedPreview(story, signal) {
+  if (story.preview) return story.preview;
+  const htmlStory = isHtmlStory(story);
+  const sourceUrl = story.sourceUrl || "";
+  if (!story.encrypted) {
+    const cached = await getCachedPreview(story.link);
+    if (cached) {
+      story.preview = cached;
+      story.previewDerived = true;
+      return cached;
+    }
+  }
+  if (story.encrypted) {
+    if (!encryptedStoryHasKey(story, sourceUrl)) {
+      story.preview = "Encrypted story - decryption key required.";
+      return story.preview;
+    }
+    const text = await fetchText(story.link, { signal });
+    const decrypted = await tryDecryptText(text, story, sourceUrl);
+    story.preview = htmlStory ? htmlTextPreview(decrypted) || "Open to read this story." : markdownTextPreview(decrypted) || "Open to read this story.";
+    story.previewDerived = true;
+    return story.preview;
+  }
+  const rangeBytes = htmlStory ? HTML_PREVIEW_RANGE : MARKDOWN_PREVIEW_RANGE;
+  const text = await fetchText(story.link, { rangeBytes, signal });
+  story.preview = htmlStory ? htmlTextPreview(text) || "Open to read this story." : markdownTextPreview(text) || "Open to read this story.";
+  story.previewDerived = true;
+  setCachedPreview(story.link, story.preview).catch(() => {});
+  return story.preview;
+}
+
+async function loadEncryptedThumbnail(story, sourceUrl, signal) {
   const encryptedUrl = story.encryptedThumbnailUrl || (story.thumbnail && /\.encrypted(?:$|\?)/i.test(story.thumbnail) ? story.thumbnail : "");
   if (!encryptedUrl) return false;
   if (story.thumbnailDecrypted) return true;
+  if (!encryptedStoryHasKey(story, sourceUrl)) return false;
   story.encryptedThumbnailUrl = encryptedUrl;
-  const response = await fetch(encryptedUrl);
+  const response = await fetch(encryptedUrl, { signal });
   if (!response.ok) throw new Error(`Could not load encrypted thumbnail (${response.status})`);
   const envelope = await response.json();
   try {
@@ -271,72 +426,264 @@ async function loadEncryptedThumbnail(story, sourceUrl) {
     return true;
   } catch (error) {
     if (error.message !== "KEY_REQUIRED") throw error;
-    story.thumbnail = "";
     return false;
   }
 }
 
+function sourceTitleFor(source, sourceInfo) {
+  if (sourceInfo.title) return sourceInfo.title;
+  if (source.title) return source.title;
+  try {
+    return new URL(source.url).hostname || "Source";
+  } catch (error) {
+    return "Source";
+  }
+}
+
+function wrapStory(story, source, sourceInfo) {
+  const encryptedThumbUrl = story.thumbnail && /\.encrypted(?:$|\?)/i.test(story.thumbnail) ? story.thumbnail : "";
+  const thumbnailUrl = encryptedThumbUrl ? "" : story.thumbnail || "";
+  const logo = sourceInfo.logo || "";
+  return {
+    ...story,
+    sourceAuthor: story.sourceAuthor || sourceInfo.author || "",
+    sourceKey: sourceInfo.key || story.sourceKey || "",
+    ...(encryptedThumbUrl ? { encryptedThumbnailUrl: encryptedThumbUrl } : {}),
+    articleUrl: story.sourceUrl || story.link,
+    thumbnail: thumbnailUrl || logo,
+    thumbnailFromSource: !thumbnailUrl && Boolean(logo),
+    sourceUrl: source.url,
+    sourceTitle: sourceTitleFor(source, sourceInfo),
+    sourceLogo: logo
+  };
+}
+
+function carryOverHydration(story, previous) {
+  if (!previous) return;
+  if (!story.preview && previous.previewDerived && previous.preview) {
+    story.preview = previous.preview;
+    story.previewDerived = true;
+  }
+  if (story.encryptedThumbnailUrl && previous.thumbnailDecrypted && previous.encryptedThumbnailUrl === story.encryptedThumbnailUrl) {
+    story.thumbnail = previous.thumbnail;
+    story.thumbnailFromSource = false;
+    story.thumbnailDecrypted = true;
+  }
+}
+
+function buildWrappedStories(entry, source, previousByLink = new Map(), { reuseExisting = false } = {}) {
+  const seen = new Set();
+  const wrapped = [];
+  const rawStories = [...entry.baseStories, ...entry.archiveStories];
+  for (const rawStory of rawStories) {
+    if (!rawStory || !rawStory.link || seen.has(rawStory.link)) continue;
+    seen.add(rawStory.link);
+    const existing = previousByLink.get(rawStory.link);
+    if (reuseExisting && existing) {
+      wrapped.push(existing);
+      continue;
+    }
+    const story = wrapStory(rawStory, source, entry.source);
+    carryOverHydration(story, existing);
+    wrapped.push(story);
+  }
+  return wrapped;
+}
+
+function rebuildLoadedStories() {
+  loadedStories = [];
+  for (const source of state.sources) {
+    const entry = sourceEntries.get(source.url);
+    if (!entry) continue;
+    for (const story of entry.stories) loadedStories.push(story);
+  }
+  storyIndex = new Map();
+  for (const story of loadedStories) {
+    if (!storyIndex.has(story.link)) storyIndex.set(story.link, story);
+  }
+}
+
+function applySourceEntry(source, result) {
+  const previous = sourceEntries.get(source.url) || null;
+  const previousByLink = new Map((previous ? previous.stories : []).map((story) => [story.link, story]));
+  const archives = result.archives || [];
+  const archivesUnchanged = Boolean(previous) && previous.archives.join("\n") === archives.join("\n");
+  const entry = {
+    source: result.source,
+    inlineJson: Boolean(result.inlineJson),
+    baseStories: result.stories,
+    archiveStories: archivesUnchanged ? previous.archiveStories : [],
+    archives,
+    archiveIndex: archivesUnchanged ? previous.archiveIndex : 0,
+    archiveErrors: archivesUnchanged ? previous.archiveErrors : [],
+    stories: []
+  };
+  entry.stories = buildWrappedStories(entry, source, previousByLink);
+  sourceEntries.set(source.url, entry);
+  loadedSources.set(source.url, result.source);
+  let stateChanged = false;
+  if (result.source.title && source.title !== result.source.title) {
+    source.title = result.source.title;
+    stateChanged = true;
+  }
+  if (result.source.key) {
+    const scope = sourceKeyScope(source.url);
+    if (!findKey(scope)) {
+      rememberKey(scope, result.source.key, { save: false });
+      stateChanged = true;
+    }
+  }
+  if (stateChanged) saveState(state);
+  for (const recommendation of result.source.recommendedSources) {
+    recommendations.set(recommendation, recommendation);
+  }
+  rebuildLoadedStories();
+  renderSourceFilter();
+  renderFeed();
+  renderSources();
+}
+
+function getPendingArchiveGroups(scopeSourceUrl = "") {
+  const groups = [];
+  for (const source of state.sources) {
+    if (scopeSourceUrl && source.url !== scopeSourceUrl) continue;
+    if (source.enabled === false || source.blocked) continue;
+    const entry = sourceEntries.get(source.url);
+    if (!entry) continue;
+    if (entry.archiveIndex < entry.archives.length) {
+      groups.push({ source, entry, archiveUrl: entry.archives[entry.archiveIndex], archiveIndex: entry.archiveIndex });
+    }
+  }
+  return groups;
+}
+
+function hasMoreArchives(scopeSourceUrl = "") {
+  return getPendingArchiveGroups(scopeSourceUrl).length > 0;
+}
+
+function countPendingArchives(scopeSourceUrl = "") {
+  let count = 0;
+  for (const source of state.sources) {
+    if (scopeSourceUrl && source.url !== scopeSourceUrl) continue;
+    if (source.enabled === false || source.blocked) continue;
+    const entry = sourceEntries.get(source.url);
+    if (!entry) continue;
+    count += Math.max(0, entry.archives.length - entry.archiveIndex);
+  }
+  return count;
+}
+
+async function loadNextArchives(scopeSourceUrl = "") {
+  if (archiveLoadPromise) return archiveLoadPromise;
+  const generation = refreshGeneration;
+  archiveLoadPromise = (async () => {
+    const groups = getPendingArchiveGroups(scopeSourceUrl);
+    const outcome = { loadedAny: false, errors: [] };
+    if (!groups.length) return outcome;
+    await Promise.all(groups.map(async ({ source, entry, archiveUrl, archiveIndex }) => {
+      if (generation !== refreshGeneration) return;
+      if (sourceEntries.get(source.url) !== entry || entry.archiveIndex !== archiveIndex) return;
+      entry.archiveIndex += 1;
+      try {
+        const stories = await loadArchiveSource(source, archiveUrl, refreshAbort ? refreshAbort.signal : undefined);
+        if (generation !== refreshGeneration) return;
+        if (sourceEntries.get(source.url) !== entry) return;
+        entry.archiveStories = entry.archiveStories.concat(stories);
+        const previousByLink = new Map(entry.stories.map((story) => [story.link, story]));
+        entry.stories = buildWrappedStories(entry, source, previousByLink, { reuseExisting: true });
+        outcome.loadedAny = true;
+      } catch (error) {
+        if (error.name === "AbortError" || generation !== refreshGeneration) return;
+        entry.archiveErrors.push(`${archiveUrl}: ${error.message}`);
+        outcome.errors.push(`${source.title || source.url}: could not load archived stories (${error.message})`);
+        if (error.message === "KEY_REQUIRED" && !pendingKeyAction) {
+          await openKeyDialog(`Enter the decryption key for archived stories from ${source.title || source.url}.`, sourceKeyScope(source.url), () => refreshFeed());
+        }
+      }
+    }));
+    if (generation !== refreshGeneration) return outcome;
+    if (outcome.loadedAny) rebuildLoadedStories();
+    return outcome;
+  })().finally(() => {
+    archiveLoadPromise = null;
+  });
+  return archiveLoadPromise;
+}
+
+function refreshViewsAfterStoriesChange({ feedLimit, sourceLimit } = {}) {
+  renderSourceFilter();
+  renderFeed(feedLimit != null ? { limit: feedLimit } : undefined);
+  if (activeSourcePageUrl && document.querySelector("#source-view.is-active")) {
+    renderSourcePageGrid(sourceLimit != null ? { limit: sourceLimit } : undefined);
+  }
+  renderSources();
+}
+
+async function loadAllArchives() {
+  if (archivesLoadingAll) return;
+  archivesLoadingAll = true;
+  const generation = refreshGeneration;
+  try {
+    while (generation === refreshGeneration && hasMoreArchives()) {
+      const pendingBefore = countPendingArchives("");
+      const outcome = await loadNextArchives("");
+      if (generation !== refreshGeneration) break;
+      if (outcome.loadedAny) refreshViewsAfterStoriesChange();
+      if (countPendingArchives("") >= pendingBefore) break;
+    }
+  } finally {
+    archivesLoadingAll = false;
+  }
+}
+
 async function refreshFeed() {
+  const generation = ++refreshGeneration;
+  if (refreshAbort) refreshAbort.abort();
+  const controller = new AbortController();
+  refreshAbort = controller;
+  const signal = controller.signal;
+  previewPool.clear();
+  previewPool = createTaskPool(HYDRATION_CONCURRENCY);
+
   const startedAt = performance.now();
   setStatus("feed-status", "Loading sources...");
   loadedStories = [];
+  storyIndex = new Map();
   recommendations = new Map();
   loadedSources = new Map();
+  sourceEntries = new Map();
+  gridStates.delete("feed-grid");
+  gridStates.delete("source-feed-grid");
   const enabled = state.sources.filter((source) => source.enabled !== false && !source.blocked);
   const sourceErrors = [];
+  let done = 0;
+  let keyDialogOpened = false;
 
-  for (const source of enabled) {
+  const tasks = enabled.map(async (source) => {
     try {
-      const result = await loadManifestSource(source);
-      loadedSources.set(source.url, result.source);
-      if (result.source.title) {
-        source.title = result.source.title;
-        saveState(state);
-      }
-      if (result.source.key) {
-        const scope = sourceKeyScope(source.url);
-        if (!findKey(scope)) {
-          state.keys.push({ scope, value: result.source.key, createdAt: new Date().toISOString(), format: "opennews-aes-gcm-v1" });
-          saveState(state);
-        }
-      }
-      for (const recommendation of result.source.recommendedSources) {
-        recommendations.set(recommendation, recommendation);
-      }
-      const thumbnailErrors = [];
-      await Promise.all(result.stories.map(async (story) => {
-        await loadPreview(story, source.url);
-        try {
-          await loadEncryptedThumbnail(story, source.url);
-        } catch (error) {
-          story.thumbnail = "";
-          thumbnailErrors.push(`${story.title}: ${error.message}`);
-        }
-      }));
-      sourceErrors.push(...thumbnailErrors.map((error) => `${result.source.title || source.title}: ${error}`));
-      for (const story of result.stories) {
-        const usesSourceLogo = !story.thumbnail && Boolean(result.source.logo);
-        const articleUrl = story.sourceUrl || story.link;
-        loadedStories.push({
-          ...story,
-          articleUrl,
-          thumbnail: story.thumbnail || result.source.logo,
-          thumbnailFromSource: usesSourceLogo,
-          sourceUrl: source.url,
-          sourceTitle: result.source.title || source.title || new URL(source.url).hostname,
-          sourceLogo: result.source.logo
-        });
-      }
+      await loadSourceWithCache(source, generation, signal);
     } catch (error) {
+      if (generation !== refreshGeneration) return;
+      if (error.name === "AbortError") return;
       if (error.message === "KEY_REQUIRED") {
-        await openKeyDialog(`Enter the decryption key for ${source.title || source.url}.`, sourceKeyScope(source.url), () => refreshFeed());
-        return;
+        if (!keyDialogOpened) {
+          keyDialogOpened = true;
+          await openKeyDialog(`Enter the decryption key for ${source.title || source.url}.`, sourceKeyScope(source.url), () => refreshFeed());
+        }
+      } else {
+        sourceErrors.push(`${source.title || source.url}: ${error.message}`);
       }
-      sourceErrors.push(`${source.title || source.url}: ${error.message}`);
+    } finally {
+      done += 1;
+      if (generation === refreshGeneration && done < enabled.length) {
+        setStatus("feed-status", `Loading sources... (${done}/${enabled.length})`);
+      }
     }
-  }
+  });
+  await Promise.allSettled(tasks);
+  if (generation !== refreshGeneration) return;
   saveState(state);
-  renderSourceFilter();
+  renderSourceFilter({ final: true });
   renderFeed();
   renderSources();
   const loadTime = formatLoadTime(performance.now() - startedAt);
@@ -349,61 +696,212 @@ async function refreshFeed() {
   );
 }
 
-function renderSourceFilter() {
+function renderSourceFilter({ final = false } = {}) {
   const select = el("source-filter");
   const current = state.prefs.sourceFilter || "";
   const options = [...new Map(loadedStories.map((story) => [story.sourceUrl, story.sourceTitle])).entries()];
   select.innerHTML = `<option value="">All sources</option>${options.map(([url, title]) =>
     `<option value="${escapeHtml(url)}">${escapeHtml(title)}</option>`
   ).join("")}`;
-  select.value = options.some(([url]) => url === current) ? current : "";
-  if (!options.some(([url]) => url === current)) state.prefs.sourceFilter = "";
+  const exists = options.some(([url]) => url === current);
+  select.value = exists ? current : "";
+  if (final && !exists) state.prefs.sourceFilter = "";
 }
 
-function renderFeed() {
+function renderFeed({ reset = false, limit } = {}) {
   let stories = [...loadedStories];
   if (state.prefs.sourceFilter) stories = stories.filter((story) => story.sourceUrl === state.prefs.sourceFilter);
-  renderStoryCards(filterAndSortStories(stories), el("feed-grid"));
+  const grid = el("feed-grid");
+  const current = gridStates.get(grid.id);
+  const effectiveLimit = reset ? PAGE_SIZE : (limit != null && limit > 0 ? limit : (current && current.limit > 0 ? current.limit : PAGE_SIZE));
+  renderStoryGrid(grid, filterAndSortStories(stories), { limit: effectiveLimit, scope: "" });
+}
+
+function renderSourcePageGrid({ limit } = {}) {
+  if (!activeSourcePageUrl) return;
+  const grid = el("source-feed-grid");
+  const current = gridStates.get(grid.id);
+  const effectiveLimit = limit != null && limit > 0 ? limit : (current && current.limit > 0 ? current.limit : PAGE_SIZE);
+  const stories = loadedStories.filter((story) => story.sourceUrl === activeSourcePageUrl);
+  renderStoryGrid(grid, filterAndSortStories(stories), { limit: effectiveLimit, scope: activeSourcePageUrl });
 }
 
 function filterAndSortStories(stories) {
+  let filtered = stories;
   if (state.prefs.dateStart) {
     const start = new Date(`${state.prefs.dateStart}T00:00:00`).getTime();
-    stories = stories.filter((story) => story.date && Date.parse(story.date) >= start);
+    filtered = filtered.filter((story) => story.time != null && story.time >= start);
   }
   if (state.prefs.dateEnd) {
     const end = new Date(`${state.prefs.dateEnd}T23:59:59`).getTime();
-    stories = stories.filter((story) => story.date && Date.parse(story.date) <= end);
+    filtered = filtered.filter((story) => story.time != null && story.time <= end);
   }
-  stories.sort((a, b) => {
-    if (!a.date && !b.date) return a.title.localeCompare(b.title);
-    if (!a.date) return 1;
-    if (!b.date) return -1;
-    const result = Date.parse(b.date) - Date.parse(a.date);
+  return [...filtered].sort((a, b) => {
+    const aHas = a.time != null;
+    const bHas = b.time != null;
+    if (!aHas && !bHas) return a.title.localeCompare(b.title);
+    if (!aHas) return 1;
+    if (!bHas) return -1;
+    const result = b.time - a.time;
     return state.prefs.sort === "oldest" ? -result : result;
   });
-  return stories;
 }
 
-function renderStoryCards(stories, grid) {
-  if (!stories.length) {
-    grid.innerHTML = `<div class="panel"><h2>No stories to show</h2><p>Add a source or adjust the filters.</p></div>`;
-    return;
-  }
-  grid.innerHTML = stories.map((story) => `
-    <article class="story-card${story.thumbnail ? " has-thumbnail" : ""}">
-      ${story.thumbnail ? `<img class="story-card-image${story.thumbnailFromSource ? " source-logo-thumbnail" : ""}" src="${escapeHtml(story.thumbnail)}" alt="" loading="lazy">` : ""}
+function storyCardHtml(story) {
+  const dateLabel = story.date ? (story.dateLabel || new Date(story.date).toLocaleDateString()) : "Undated";
+  return `
+    <article class="story-card${story.thumbnail ? " has-thumbnail" : ""}" data-story-card="${escapeHtml(story.link)}">
+      ${story.thumbnail ? `<img class="story-card-image${story.thumbnailFromSource ? " source-logo-thumbnail" : ""}" src="${escapeHtml(story.thumbnail)}" alt="" loading="lazy" decoding="async">` : ""}
       <div class="story-card-body">
         <div class="story-meta">
           <a class="story-source-link" href="#source=${encodeURIComponent(story.sourceUrl)}">${escapeHtml(story.sourceTitle)}</a>
-          <time datetime="${escapeHtml(story.date || "")}">${story.date ? escapeHtml(new Date(story.date).toLocaleDateString()) : "Undated"}</time>
+          <time datetime="${escapeHtml(story.date || "")}">${escapeHtml(dateLabel)}</time>
           <button class="link-button story-manage-source" type="button" data-manage-source="${escapeHtml(story.sourceUrl)}">Manage source</button>
         </div>
         <h2><button class="story-link" type="button" data-story="${escapeHtml(story.link)}">${escapeHtml(story.title)}</button></h2>
-        <p class="story-preview">${escapeHtml(story.preview)}</p>
+        <p class="story-preview">${escapeHtml(story.preview || "")}</p>
       </div>
     </article>
-  `).join("");
+  `;
+}
+
+function loadMoreButtonHtml(gridId, moreLocal, remaining) {
+  const label = moreLocal ? `Load more stories (${remaining} more)` : "Load older stories";
+  return `<div class="feed-load-more"><button class="link-button" type="button" data-load-more="${escapeHtml(gridId)}">${label}</button></div>`;
+}
+
+function unobserveGrid(grid) {
+  grid.querySelectorAll("[data-observed]").forEach((node) => {
+    if (cardObserver) cardObserver.unobserve(node);
+    if (loadMoreObserver) loadMoreObserver.unobserve(node);
+    delete node.dataset.observed;
+  });
+}
+
+function observeGrid(grid) {
+  grid.querySelectorAll(".story-card[data-story-card]").forEach((card) => {
+    if (card.dataset.observed === "1") return;
+    card.dataset.observed = "1";
+    if (cardObserver) cardObserver.observe(card);
+    else hydrateCard(card);
+  });
+  grid.querySelectorAll("[data-load-more]").forEach((button) => {
+    if (button.dataset.observed === "1") return;
+    button.dataset.observed = "1";
+    if (loadMoreObserver) loadMoreObserver.observe(button);
+  });
+}
+
+function renderStoryGrid(grid, stories, { limit = PAGE_SIZE, scope = "" } = {}) {
+  unobserveGrid(grid);
+  if (!stories.length) {
+    if (hasMoreArchives(scope)) {
+      gridStates.set(grid.id, { stories: [], limit: 0, scope, loading: false });
+      grid.innerHTML = loadMoreButtonHtml(grid.id, false, 0);
+      observeGrid(grid);
+      return;
+    }
+    gridStates.delete(grid.id);
+    grid.innerHTML = `<div class="panel"><h2>No stories to show</h2><p>Add a source or adjust the filters.</p></div>`;
+    return;
+  }
+  const target = limit > 0 ? limit : PAGE_SIZE;
+  const shown = Math.max(1, Math.min(target, stories.length));
+  const moreLocal = shown < stories.length;
+  const moreArchives = !moreLocal && hasMoreArchives(scope);
+  const loadMore = (moreLocal || moreArchives) ? loadMoreButtonHtml(grid.id, moreLocal, stories.length - shown) : "";
+  gridStates.set(grid.id, { stories, limit: shown, scope, loading: false });
+  grid.innerHTML = stories.slice(0, shown).map(storyCardHtml).join("") + loadMore;
+  observeGrid(grid);
+}
+
+async function hydrateCard(card) {
+  const story = storyIndex.get(card.dataset.storyCard);
+  if (!story || story.hydrating) return;
+  if (story.preview && !story.encryptedThumbnailUrl) return;
+  if (story.hydrated) return;
+  story.hydrating = true;
+  const signal = refreshAbort ? refreshAbort.signal : undefined;
+  try {
+    if (!story.preview) {
+      try {
+        await previewPool.run((taskSignal) => fetchDerivedPreview(story, taskSignal), signal);
+      } catch (error) {
+        if (error.name === "AbortError") return;
+        story.preview = error.message === "KEY_REQUIRED"
+          ? "Encrypted story - decryption key required."
+          : "Open to read this story.";
+      }
+      updateStoryCard(story);
+    }
+    if (story.encryptedThumbnailUrl && !story.thumbnailDecrypted) {
+      try {
+        await previewPool.run((taskSignal) => loadEncryptedThumbnail(story, story.sourceUrl, taskSignal), signal);
+      } catch (error) {
+        if (error.name === "AbortError") return;
+      }
+      if (story.thumbnailDecrypted) updateStoryCard(story);
+    }
+    story.hydrated = true;
+  } finally {
+    story.hydrating = false;
+  }
+}
+
+function updateStoryCard(story) {
+  const cards = document.querySelectorAll(".story-card[data-story-card]");
+  for (const card of cards) {
+    if (card.dataset.storyCard !== story.link) continue;
+    const preview = card.querySelector(".story-preview");
+    if (preview && story.preview && preview.textContent !== story.preview) preview.textContent = story.preview;
+    let image = card.querySelector(".story-card-image");
+    if (story.thumbnail) {
+      if (!image) {
+        image = document.createElement("img");
+        image.className = "story-card-image";
+        image.alt = "";
+        image.loading = "lazy";
+        image.decoding = "async";
+        card.classList.add("has-thumbnail");
+        card.prepend(image);
+      }
+      if (image.getAttribute("src") !== story.thumbnail) image.src = story.thumbnail;
+      image.classList.toggle("source-logo-thumbnail", Boolean(story.thumbnailFromSource));
+    } else if (image) {
+      image.remove();
+      card.classList.remove("has-thumbnail");
+    }
+  }
+}
+
+async function loadMoreStories(gridId) {
+  const grid = el(gridId);
+  const gridState = gridStates.get(gridId);
+  if (!grid || !gridState) return;
+  if (gridState.stories.length > gridState.limit) {
+    const nextLimit = gridState.limit + PAGE_SIZE;
+    if (gridId === "feed-grid") renderFeed({ limit: nextLimit });
+    else renderSourcePageGrid({ limit: nextLimit });
+    return;
+  }
+  if (gridState.loading) return;
+  const scope = gridState.scope || "";
+  if (!hasMoreArchives(scope)) return;
+  gridState.loading = true;
+  const button = grid.querySelector("[data-load-more]");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading archived stories...";
+  }
+  const generation = refreshGeneration;
+  const outcome = await loadNextArchives(scope);
+  if (generation !== refreshGeneration) return;
+  const nextLimit = gridState.limit + (outcome.loadedAny ? PAGE_SIZE : 0);
+  refreshViewsAfterStoriesChange({
+    feedLimit: gridId === "feed-grid" ? nextLimit : undefined,
+    sourceLimit: gridId === "source-feed-grid" ? nextLimit : undefined
+  });
+  if (outcome.errors.length) setStatus("feed-status", outcome.errors.join(" "), true);
 }
 
 function storyHeading(story, author) {
@@ -891,7 +1389,7 @@ async function openHtmlStory(story, readerMode = false) {
 }
 
 async function openStory(link, options = {}) {
-  const story = loadedStories.find((item) => item.link === link);
+  const story = storyIndex.get(link) || loadedStories.find((item) => item.link === link);
   if (!story) {
     teardownHtmlStory();
     return;
@@ -919,12 +1417,8 @@ async function openStory(link, options = {}) {
       const author = story.author || story.sourceAuthor || "";
       const bodyWithoutDuplicateTitle = text.replace(/^\s*#\s+[^\n]+\s*\n/, "");
       await loadEncryptedThumbnail(story, story.sourceUrl);
+      updateStoryCard(story);
       const storyContent = await renderStoryContent(bodyWithoutDuplicateTitle, story);
-      renderFeed();
-      renderStoryCards(
-        filterAndSortStories(loadedStories.filter((item) => item.sourceUrl === story.sourceUrl)),
-        el("source-feed-grid")
-      );
       reader.innerHTML = `${storyHeading(story, author)}${storyContent}`;
     } catch (error) {
       if (error.message === "KEY_REQUIRED") {
@@ -941,10 +1435,11 @@ function openSourcePage(sourceUrl) {
   const source = loadedSources.get(sourceUrl);
   const configuredSource = state.sources.find((item) => item.url === sourceUrl);
   if (!source && !configuredSource) {
+    activeSourcePageUrl = "";
     showView("feed");
     return;
   }
-  const title = source?.title || configuredSource.title || new URL(sourceUrl).hostname;
+  const title = source?.title || configuredSource.title || sourceTitleFor({ url: sourceUrl }, {});
   el("source-page-title").textContent = title;
   el("source-page-description").textContent = source?.description || "";
   const removeButton = el("source-page-remove");
@@ -960,8 +1455,8 @@ function openSourcePage(sourceUrl) {
     logo.alt = "";
     logo.hidden = true;
   }
-  const stories = loadedStories.filter((story) => story.sourceUrl === sourceUrl);
-  renderStoryCards(filterAndSortStories(stories), el("source-feed-grid"));
+  activeSourcePageUrl = sourceUrl;
+  renderSourcePageGrid({ limit: PAGE_SIZE });
   showView("source");
 }
 
@@ -1059,7 +1554,9 @@ async function removeSource(url) {
   if (!source) throw new Error("This source is no longer configured.");
   state.sources = state.sources.filter((item) => item.url !== url);
   state.keys = state.keys.filter((item) => item.scope !== sourceKeyScope(url));
+  rebuildKeyIndex();
   if (state.prefs.sourceFilter === url) state.prefs.sourceFilter = "";
+  if (activeSourcePageUrl === url) activeSourcePageUrl = "";
   saveState(state);
   pendingSourceRemovalUrl = null;
   el("remove-source-dialog").close();
@@ -1161,9 +1658,9 @@ function bindEvents() {
     el("source-filter").value = "";
     el("sort-filter").value = "latest";
     saveState(state);
-    renderFeed();
+    renderFeed({ reset: true });
   });
-  el("source-filter").addEventListener("change", (event) => { state.prefs.sourceFilter = event.target.value; saveState(state); renderFeed(); });
+  el("source-filter").addEventListener("change", (event) => { state.prefs.sourceFilter = event.target.value; saveState(state); renderFeed({ reset: true }); });
   el("sort-filter").addEventListener("change", (event) => {
     const mode = event.target.value;
     if (mode === "latest" || mode === "oldest") {
@@ -1172,7 +1669,7 @@ function bindEvents() {
       state.prefs.dateEnd = "";
       state.prefs.sort = mode === "oldest" ? "oldest" : "newest";
       saveState(state);
-      renderFeed();
+      renderFeed({ reset: true });
       return;
     }
     el("date-start").value = state.prefs.dateStart || "";
@@ -1201,10 +1698,16 @@ function bindEvents() {
     saveState(state);
     el("sort-filter").value = "custom";
     el("date-range-dialog").close();
-    renderFeed();
+    renderFeed({ reset: true });
+    if (hasMoreArchives("")) loadAllArchives();
   });
 
   const handleStoryGridClick = (event) => {
+    const loadMoreButton = event.target.closest("[data-load-more]");
+    if (loadMoreButton) {
+      loadMoreStories(loadMoreButton.dataset.loadMore);
+      return;
+    }
     const manageButton = event.target.closest("[data-manage-source]");
     if (manageButton) {
       const sourceUrl = manageButton.dataset.manageSource;
@@ -1273,6 +1776,7 @@ function bindEvents() {
         state.keys.push(...imported.keys.filter((key) => !keyScopes.has(key.scope)));
         state.prefs = { ...state.prefs, ...imported.prefs };
       }
+      rebuildKeyIndex();
       saveState(state);
       applyAppearance();
       setStatus("import-status", "Import completed.");
@@ -1281,6 +1785,24 @@ function bindEvents() {
       setStatus("import-status", error.message, true);
     }
   });
+}
+
+function setupObservers() {
+  if (typeof IntersectionObserver !== "function") return;
+  cardObserver = new IntersectionObserver((entries, observer) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      observer.unobserve(entry.target);
+      hydrateCard(entry.target);
+    }
+  }, { rootMargin: "300px 0px" });
+  loadMoreObserver = new IntersectionObserver((entries, observer) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      observer.unobserve(entry.target);
+      loadMoreStories(entry.target.dataset.loadMore);
+    }
+  }, { rootMargin: "300px 0px" });
 }
 
 function hydratePreferences() {
@@ -1296,10 +1818,13 @@ function hydratePreferences() {
 }
 
 async function initialize() {
+  rebuildKeyIndex();
+  setupObservers();
   bindEvents();
   hydratePreferences();
   applyAppearance();
   await loadVersion();
+  prunePreviewCache().catch(() => {});
   if (!state.sources.length) {
     setStatus("feed-status", "No sources configured.");
   }

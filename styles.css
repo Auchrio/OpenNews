@@ -281,6 +281,9 @@ main {
 .story-link { color: #2a7ae2; font-size: inherit; font-weight: 400; text-decoration: none; overflow-wrap: anywhere; white-space: normal; }
 .story-link:hover { color: #1756a9; text-decoration: underline; }
 .story-preview { margin: 0; color: #444; font-size: 15px; line-height: 1.55; }
+.feed-load-more { padding: 20px 0; text-align: center; border-bottom: 1px solid #e8e8e8; }
+.feed-load-more .link-button { font-size: 14px; font-weight: 400; }
+.feed-load-more .link-button:disabled { opacity: .6; cursor: default; }
 .date-range-fields { display: flex; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 16px; }
 .date-range-fields label { min-width: min(140px, 100%); flex: 1 1 140px; }
 .date-range-fields input { min-height: 34px; padding: 5px; border: 1px solid #ddd; }
@@ -366,6 +369,7 @@ body[data-theme="dark"] .options-menu-list select,
 body[data-theme="dark"] input,
 body[data-theme="dark"] textarea { color: #e6e8eb; background: #252930; border-color: #454b55; }
 body[data-theme="dark"] .story-card { background: #17191d; border-color: #383d46; }
+body[data-theme="dark"] .feed-load-more { border-color: #383d46; }
 body[data-theme="dark"] .story-meta,
 body[data-theme="dark"] .story-meta a,
 body[data-theme="dark"] .story-reader .origin { color: #a4aab2; }

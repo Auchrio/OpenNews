@@ -28,7 +28,7 @@ A free and open source news platform which promotes freedom of expression and in
 Sources for the site should be loadable from any trivial server available on the wider internet, or via sources on the local network, synergised via a JSON file hosted on the root address of said server, which points to the specific markdown files which host the individual news stories.
 
 \
-Story metadata belongs in the JSON manifest. Each story can specify its author, thumbnail, and feed preview there. If a preview is omitted, OpenNews derives one from the Markdown story text; if a thumbnail is omitted, the source logo is used when available.
+Story metadata belongs in the JSON manifest. Each story can specify its author, thumbnail, and feed preview there. If a preview is omitted, OpenNews derives one from the Markdown story text; if a thumbnail is omitted, the source logo is used when available. For large multi-year sources, include a `preview` for each story and split older stories into archive chunks with the optional `archives` field so the app can load history in the background without fetching every story file.
 
 <br />
 
@@ -116,6 +116,25 @@ For source structure and publishing requirements without reader-UI instructions,
   }
 }
 ```
+
+### Large and historical sources
+
+The feed loads quickly even when a source contains years of stories:
+
+- Cards render in pages of 60, and more stories load automatically (or with the **Load more** button) as the reader scrolls.
+- Previews and encrypted thumbnails are fetched only for cards near the viewport, using a small concurrency pool so opening a story is not stuck behind background requests.
+- Manifests and derived previews are cached in the browser's IndexedDB. Cached manifests are shown immediately and revalidated with conditional requests; previews expire after 7 days. Encrypted story or thumbnail plaintext is not persisted to the cache.
+- Sources can split older stories into archive files referenced by `archives`:
+
+```json
+{
+  "source": { "title": "Example News" },
+  "stories": [],
+  "archives": ["./archive/2025.json", "./archive/2024.json"]
+}
+```
+
+Archive chunks load only when the reader loads older stories or applies a date-range filter. See [how-to-create-a-source.md](./how-to-create-a-source.md#large-sources-and-archives) for the archive file format.
 
 ## Encryption
 

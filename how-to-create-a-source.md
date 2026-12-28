@@ -62,12 +62,33 @@ Use a JSON object with a `source` object and a `stories` array:
 - `sourceUrl` (optional, HTML stories): original article URL used by the reader's **View source** action. Falls back to `link` when omitted.
 - `author` (optional): overrides the source author.
 - `publishedAt` (optional): ISO 8601 date/time; `date` and `published` are also accepted.
-- `preview` (optional): short feed summary. If omitted, a preview is derived from the Markdown text or stripped from the HTML text.
+- `preview` (optional, strongly recommended for large sources): short feed summary. If omitted, a preview is derived from the Markdown text or stripped from the HTML text by fetching the start of the story file. Sources with many historical stories should include a preview for every story so the feed does not need to request story files to render cards.
 - `thumbnail` (optional): image shown with the story. If omitted, the source logo is used when available.
 - `key` (optional): key for an encrypted story. A key placed in a public manifest is not private.
 - `encrypted` (optional): set to `true` when the story content is an encrypted envelope. Links ending in `.encrypted` are also recognized.
 
 All relative story and thumbnail URLs are resolved from the manifest URL. A story thumbnail in the manifest takes precedence over the source logo. Story author takes precedence over the source author.
+
+### Large sources and archives
+
+A source can list recent stories in the main manifest and split older stories into archive files:
+
+```json
+{
+  "source": { "title": "Local News" },
+  "stories": [
+    { "id": "latest", "title": "Latest story", "link": "./stories/latest.md", "preview": "Summary." }
+  ],
+  "archives": [
+    "./archive/2025.json",
+    "./archive/2024.json"
+  ]
+}
+```
+
+Archive entries may also be objects with a `url` field. Each archive file is either a JSON array of story objects or an object with a `stories` array (the same story fields as the main manifest). Relative story links inside an archive are resolved from that archive file's URL, so links usually start with `../stories/...` when archives live in an `archive/` directory.
+
+Archives are not fetched when the source first loads. OpenNews loads the next archive chunk when the reader reaches the end of the currently loaded stories (or when a custom date-range filter needs older content). Put recent stories first and older archive chunks in order from newest to oldest. Preview caching works best when archive entries include `preview` and `publishedAt`. Archive data is cached in the browser's IndexedDB after the first successful fetch, and archive files may be encrypted with the source key in the same way as the manifest.
 
 ### HTML stories
 

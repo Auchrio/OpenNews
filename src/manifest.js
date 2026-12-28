@@ -1,3 +1,5 @@
+const storyDateFormatter = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric" });
+
 export function resolveUrl(baseUrl, value) {
   if (!value || typeof value !== "string") return null;
   try {
@@ -31,12 +33,26 @@ export function resolveManifestUrl(value) {
   return url.toString();
 }
 
+function normalizeArchives(value, manifestUrl) {
+  if (!Array.isArray(value)) return [];
+  const archives = [];
+  for (const item of value) {
+    const raw = typeof item === "string" ? item : item && typeof item.url === "string" ? item.url : item && typeof item.link === "string" ? item.link : "";
+    if (!raw) continue;
+    const url = resolveUrl(manifestUrl, raw);
+    if (url && !archives.includes(url)) archives.push(url);
+  }
+  return archives;
+}
+
 export function normalizeManifest(manifest, manifestUrl) {
   const entries = [];
   let sourceInfo = { title: "", description: "", author: "", logo: "", recommendedSources: [] };
+  let archives = [];
 
   if (manifest && typeof manifest === "object" && Array.isArray(manifest.stories)) {
     sourceInfo = normalizeSourceInfo(manifest.source || manifest, manifestUrl);
+    archives = normalizeArchives(manifest.archives, manifestUrl);
     for (let index = 0; index < manifest.stories.length; index++) {
       const entry = normalizeStory(manifest.stories[index], manifestUrl, index, sourceInfo.key, sourceInfo.author);
       if (entry) entries.push(entry);
@@ -45,13 +61,13 @@ export function normalizeManifest(manifest, manifestUrl) {
     if (manifest.source && typeof manifest.source === "object") sourceInfo = normalizeSourceInfo(manifest.source, manifestUrl);
     for (const [key, value] of Object.entries(manifest)) {
       if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-      if (key === "source" || key === "stories") continue;
+      if (key === "source" || key === "stories" || key === "archives") continue;
       const entry = normalizeStory({ id: key, ...value }, manifestUrl, entries.length, sourceInfo.key, sourceInfo.author);
       if (entry) entries.push(entry);
     }
   }
 
-  return { source: sourceInfo, stories: entries };
+  return { source: sourceInfo, stories: entries, archives };
 }
 
 function normalizeSourceInfo(value, manifestUrl) {
@@ -93,6 +109,8 @@ function normalizeStory(value, manifestUrl, index, sourceKey = "", sourceAuthor 
   const thumbnail = resolveUrl(manifestUrl, typeof value.thumbnail === "string" ? value.thumbnail : "");
   const dateValue = value.publishedAt || value.date || value.published || null;
   const date = dateValue && !Number.isNaN(Date.parse(dateValue)) ? new Date(dateValue).toISOString() : null;
+  const time = date ? Date.parse(date) : null;
+  const dateLabel = date ? storyDateFormatter.format(new Date(date)) : "";
   const articleUrl = resolveUrl(link, typeof value.sourceUrl === "string" ? value.sourceUrl : "") || link;
   return {
     id: typeof value.id === "string" ? value.id : `${link}:${index}`,
@@ -104,6 +122,8 @@ function normalizeStory(value, manifestUrl, index, sourceKey = "", sourceAuthor 
     isHtml,
     ...(isHtml ? { sourceUrl: articleUrl } : {}),
     date,
+    time,
+    dateLabel,
     author: typeof value.author === "string" ? value.author : "",
     sourceAuthor,
     key: typeof value.key === "string" ? value.key : sourceKey,
